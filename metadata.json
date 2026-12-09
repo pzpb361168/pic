@@ -1,0 +1,6 @@
+{
+  "name": "墨影绘室 · 小说角色生图工作台",
+  "description": "面向都市悬疑小说创作者的角色人设与插画生成工作台，内置角色档案、统一画风提示词与画廊管理。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
