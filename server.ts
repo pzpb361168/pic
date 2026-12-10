@@ -1,9 +1,16 @@
 import 'dotenv/config';
+import { GoogleGenAI, Type } from '@google/genai';
 import express, { type Request, type Response } from 'express';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  getImageFromR2,
+  getR2Config,
+  listR2Images,
+  uploadImageToR2,
+} from './server/r2Storage.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -271,14 +278,83 @@ async function extractImagesFromUpstream(
   return images;
 }
 
+interface PersistedImageItem {
+  src: string;
+  revisedPrompt?: string;
+  r2Key?: string;
+  r2DateGroup?: string;
+  r2PublicUrl?: string;
+  r2Error?: string;
+}
+
+async function persistImagesToR2IfConfigured(
+  images: Array<{ src: string; revisedPrompt?: string }>,
+  kind: 'gen' | 'edit',
+): Promise<PersistedImageItem[]> {
+  const r2Config = getR2Config();
+  if (!r2Config.configured) {
+    return images;
+  }
+
+  const results: PersistedImageItem[] = [];
+  for (const item of images) {
+    try {
+      let buffer: Buffer | null = null;
+      let mime: 'image/png' | 'image/jpeg' | 'image/webp' | null = null;
+
+      const dataMatch = DATA_URL_IMAGE_PATTERN.exec(item.src);
+      if (dataMatch) {
+        const cleanB64 = dataMatch[2].replace(/\s+/g, '');
+        const decoded = Buffer.from(cleanB64, 'base64');
+        mime = detectImageMagicMime(decoded);
+        if (mime) {
+          buffer = decoded;
+        }
+      } else if (isSafeHttpUrl(item.src)) {
+        const fetched = await fetch(item.src, { signal: AbortSignal.timeout(30_000) });
+        if (fetched.ok) {
+          const decoded = Buffer.from(await fetched.arrayBuffer());
+          mime = detectImageMagicMime(decoded);
+          if (mime && decoded.length <= MAX_UPLOAD_IMAGE_BYTES * 2) {
+            buffer = decoded;
+          }
+        }
+      }
+
+      if (!buffer || !mime) {
+        results.push({ ...item, r2Error: '无法解析图像字节流，已回退本地展示。' });
+        continue;
+      }
+
+      const uploaded = await uploadImageToR2(buffer, mime, kind);
+      results.push({
+        src: uploaded.proxyUrl,
+        revisedPrompt: item.revisedPrompt,
+        r2Key: uploaded.key,
+        r2DateGroup: uploaded.dateGroup,
+        r2PublicUrl: uploaded.publicUrl || undefined,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'R2 上传失败';
+      console.error('[R2 Upload Error]:', msg);
+      results.push({
+        ...item,
+        r2Error: 'R2 云端上传失败，已保留当前图片。',
+      });
+    }
+  }
+
+  return results;
+}
+
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
 
-  // Higher JSON body limit strictly for image edit DataURL payloads
+  // Higher JSON body limit strictly for image edit DataURL payloads (main + up to 4 reference images)
   app.post(
     '/api/images/edit',
-    express.json({ limit: '16mb' }),
+    express.json({ limit: '48mb' }),
     async (req: Request, res: Response) => {
       const config = getValidatedApiConfig();
       if (!config.editUrl || !config.key) {
@@ -317,34 +393,90 @@ async function startServer() {
       const rawCount = typeof body.n === 'number' ? Math.trunc(body.n) : 1;
       const n = Math.min(Math.max(rawCount, 1), 4);
 
-      const imageDataUrl = typeof body.imageDataUrl === 'string' ? body.imageDataUrl.trim() : '';
-      const match = DATA_URL_IMAGE_PATTERN.exec(imageDataUrl);
-      if (!match) {
-        res.status(400).json({ error: '请上传有效的 PNG、JPEG 或 WebP 格式图片。' });
+      const size = typeof body.size === 'string' && body.size.trim() ? body.size.trim() : 'auto';
+      if (!ALLOWED_SIZES.has(size)) {
+        res.status(400).json({ error: '不支持的画布尺寸参数。' });
         return;
       }
 
-      const cleanBase64 = match[2].replace(/\s+/g, '');
-      const imageBuffer = Buffer.from(cleanBase64, 'base64');
-      if (imageBuffer.length === 0 || imageBuffer.length > MAX_UPLOAD_IMAGE_BYTES) {
-        res.status(400).json({ error: '源图片大小不能超过 10 MB。' });
+      const quality =
+        typeof body.quality === 'string' && body.quality.trim() ? body.quality.trim() : 'auto';
+      if (!ALLOWED_QUALITIES.has(quality)) {
+        res.status(400).json({ error: '不支持的画质参数。' });
         return;
       }
 
-      const detectedMime = detectImageMagicMime(imageBuffer);
-      if (!detectedMime) {
-        res.status(400).json({ error: '无法识别该图片文件内容，请上传标准 PNG、JPG 或 WebP 图片。' });
+      const uploadKind: 'gen' | 'edit' = body.kind === 'gen' ? 'gen' : 'edit';
+
+      const decodeValidatedImage = (
+        rawDataUrl: unknown,
+        label: string,
+      ): { buffer: Buffer; mime: string; ext: string } | { error: string } => {
+        const dataUrl = typeof rawDataUrl === 'string' ? rawDataUrl.trim() : '';
+        const match = DATA_URL_IMAGE_PATTERN.exec(dataUrl);
+        if (!match) {
+          return { error: `${label}格式无效，请上传 PNG、JPEG 或 WebP 图片。` };
+        }
+        const cleanBase64 = match[2].replace(/\s+/g, '');
+        const buffer = Buffer.from(cleanBase64, 'base64');
+        if (buffer.length === 0 || buffer.length > MAX_UPLOAD_IMAGE_BYTES) {
+          return { error: `${label}大小不能超过 10 MB。` };
+        }
+        const mime = detectImageMagicMime(buffer);
+        if (!mime) {
+          return { error: `无法识别${label}文件内容，请上传标准 PNG、JPG 或 WebP 图片。` };
+        }
+        const ext = mime === 'image/jpeg' ? 'jpg' : mime === 'image/webp' ? 'webp' : 'png';
+        return { buffer, mime, ext };
+      };
+
+      const mainImage = decodeValidatedImage(body.imageDataUrl, '待修改主图');
+      if ('error' in mainImage) {
+        res.status(400).json({ error: mainImage.error });
         return;
       }
 
-      const ext =
-        detectedMime === 'image/jpeg' ? 'jpg' : detectedMime === 'image/webp' ? 'webp' : 'png';
+      const referenceImages: Array<{ buffer: Buffer; mime: string; ext: string }> = [];
+      if (Array.isArray(body.referenceImageDataUrls)) {
+        if (body.referenceImageDataUrls.length > 4) {
+          res.status(400).json({ error: '单次最多附加 4 张参考图片。' });
+          return;
+        }
+        for (let idx = 0; idx < body.referenceImageDataUrls.length; idx += 1) {
+          const decoded = decodeValidatedImage(
+            body.referenceImageDataUrls[idx],
+            `参考图片 ${idx + 1}`,
+          );
+          if ('error' in decoded) {
+            res.status(400).json({ error: decoded.error });
+            return;
+          }
+          referenceImages.push(decoded);
+        }
+      }
 
       const formData = new FormData();
       formData.append('prompt', prompt);
       formData.append('model', requestedModel);
       formData.append('n', String(n));
-      formData.append('image', new Blob([imageBuffer], { type: detectedMime }), `source.${ext}`);
+      if (size !== 'auto') {
+        formData.append('size', size);
+      }
+      if (quality !== 'auto') {
+        formData.append('quality', quality);
+      }
+      formData.append(
+        'image',
+        new Blob([new Uint8Array(mainImage.buffer)], { type: mainImage.mime }),
+        `image_1.${mainImage.ext}`,
+      );
+      referenceImages.forEach((refImg, idx) => {
+        formData.append(
+          'image',
+          new Blob([new Uint8Array(refImg.buffer)], { type: refImg.mime }),
+          `image_${idx + 2}.${refImg.ext}`,
+        );
+      });
 
       try {
         const upstreamRes = await fetch(config.editUrl, {
@@ -373,14 +505,18 @@ async function startServer() {
           return;
         }
 
-        const images = await extractImagesFromUpstream(parsedData);
-        if (images.length === 0) {
+        const extracted = await extractImagesFromUpstream(parsedData);
+        if (extracted.length === 0) {
           res.status(502).json({ error: '改图接口未返回有效的图像数据。' });
           return;
         }
 
+        const images = await persistImagesToR2IfConfigured(extracted, uploadKind);
+
         res.json({
           model: requestedModel,
+          size,
+          quality,
           createdAt: Date.now(),
           images,
         });
@@ -400,12 +536,332 @@ async function startServer() {
 
   app.get('/api/config', (_req: Request, res: Response) => {
     const config = getValidatedApiConfig();
+    const r2 = getR2Config();
     res.json({
       configured: Boolean(config.url && config.key),
       editConfigured: Boolean(config.editUrl && config.key),
       defaultModel: config.defaultModel,
       endpointHost: config.endpointHost,
       message: config.error || null,
+      r2Configured: r2.configured,
+      r2Bucket: r2.bucket,
+      r2Prefix: r2.prefix,
+    });
+  });
+
+  app.get('/api/r2/image', async (req: Request, res: Response) => {
+    const key = typeof req.query.key === 'string' ? req.query.key.trim() : '';
+    if (!key) {
+      res.status(400).json({ error: '缺少图片路径参数。' });
+      return;
+    }
+
+    try {
+      const obj = await getImageFromR2(key);
+      if (!obj) {
+        res.status(404).json({ error: '未找到对应的云端图片或路径无效。' });
+        return;
+      }
+      res.setHeader('Content-Type', obj.contentType);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.send(obj.buffer);
+    } catch {
+      res.status(404).json({ error: '读取 R2 图片失败。' });
+    }
+  });
+
+  app.get('/api/r2/list', async (_req: Request, res: Response) => {
+    const r2 = getR2Config();
+    if (!r2.configured) {
+      res.json({
+        configured: false,
+        bucket: null,
+        prefix: r2.prefix,
+        items: [],
+      });
+      return;
+    }
+
+    try {
+      const items = await listR2Images(180);
+      res.json({
+        configured: true,
+        bucket: r2.bucket,
+        prefix: r2.prefix,
+        items,
+      });
+    } catch {
+      res.status(502).json({
+        error: '无法读取 R2 存储桶文件列表，请检查 Secrets 中的 R2 凭据与权限。',
+      });
+    }
+  });
+
+  app.post('/api/chapters/storyboard', async (req: Request, res: Response) => {
+    const body = req.body as Record<string, unknown> | null;
+    if (!body || typeof body !== 'object') {
+      res.status(400).json({ error: '请求体必须为 JSON 对象。' });
+      return;
+    }
+
+    const rawContent = typeof body.content === 'string' ? body.content.trim() : '';
+    if (rawContent.length < 20) {
+      res.status(400).json({ error: '章节内容过短，请至少提供 20 字的小说正文。' });
+      return;
+    }
+    if (rawContent.length > 40_000) {
+      res.status(400).json({ error: '单次上传章节正文不能超过 40,000 字。' });
+      return;
+    }
+
+    const rawTitle = typeof body.title === 'string' ? body.title.trim().slice(0, 120) : '';
+    const requestedCount = typeof body.panelCount === 'number' ? Math.trunc(body.panelCount) : 8;
+    const panelCount = Math.min(Math.max(requestedCount, 4), 16);
+
+    const rawChars = Array.isArray(body.characters) ? body.characters : [];
+    const characterSpecs = rawChars
+      .filter(
+        (c): c is { name: string; appearance: string } =>
+          Boolean(c) &&
+          typeof c === 'object' &&
+          typeof (c as { name?: unknown }).name === 'string' &&
+          typeof (c as { appearance?: unknown }).appearance === 'string',
+      )
+      .slice(0, 12)
+      .map((c) => ({
+        name: c.name.trim().slice(0, 40),
+        appearance: c.appearance.trim().slice(0, 240),
+      }));
+
+    interface StoryboardPanelPayload {
+      title: string;
+      shotType: string;
+      characters: string[];
+      narration: string;
+      dialogues: Array<{ speaker: string; text: string; position: 'left' | 'right' }>;
+      promptZh: string;
+      promptEn: string;
+    }
+
+    const buildFallbackPanels = (): {
+      chapterTitle: string;
+      panels: StoryboardPanelPayload[];
+    } => {
+      const lines = rawContent
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0);
+
+      let chapterTitle = rawTitle || '新上传章节';
+      const contentLines = [...lines];
+      if (contentLines[0]?.startsWith('#')) {
+        const heading = contentLines[0].replace(/^#+\s*/, '').trim();
+        if (heading && !rawTitle) chapterTitle = heading;
+        contentLines.shift();
+      }
+
+      const effectiveCount = Math.min(panelCount, Math.max(1, contentLines.length));
+      const chunkSize = Math.ceil(contentLines.length / effectiveCount);
+      const shotCycle = [
+        '中景 · 开篇入戏',
+        '近景 · 情绪细节',
+        '双人中景 · 对话交锋',
+        '特写 · 关键线索',
+        '全景 · 氛围推进',
+        '仰角中景 · 冲突升级',
+      ];
+
+      const panels: StoryboardPanelPayload[] = [];
+      for (let i = 0; i < effectiveCount; i += 1) {
+        const chunk = contentLines.slice(i * chunkSize, (i + 1) * chunkSize);
+        if (chunk.length === 0) continue;
+        const joined = chunk.join(' ');
+        const matchedChars = characterSpecs
+          .filter((c) => joined.includes(c.name))
+          .map((c) => c.name);
+        const presentChars = matchedChars.length > 0 ? matchedChars : ['主要角色'];
+
+        const dialogues: Array<{ speaker: string; text: string; position: 'left' | 'right' }> = [];
+        const quoteRegex = /[“"]([^”"]{2,60})[”"]/g;
+        let qMatch: RegExpExecArray | null = quoteRegex.exec(joined);
+        let dIdx = 0;
+        while (qMatch && dialogues.length < 2) {
+          dialogues.push({
+            speaker: presentChars[dIdx % presentChars.length],
+            text: qMatch[1].trim(),
+            position: dIdx % 2 === 0 ? 'left' : 'right',
+          });
+          dIdx += 1;
+          qMatch = quoteRegex.exec(joined);
+        }
+
+        const charAppearances = characterSpecs
+          .filter((c) => presentChars.includes(c.name))
+          .map((c) => `${c.name}（${c.appearance}）`)
+          .join('；');
+
+        const cleanExcerpt = joined.replace(/^>\s*/g, '').slice(0, 140);
+        const titleSnippet = cleanExcerpt.replace(/[“”"，。！？：；\s]/g, '').slice(0, 10) || `分镜 ${i + 1}`;
+
+        panels.push({
+          title: titleSnippet,
+          shotType: shotCycle[i % shotCycle.length],
+          characters: presentChars,
+          narration: cleanExcerpt.length > 90 ? `${cleanExcerpt.slice(0, 88)}…` : cleanExcerpt,
+          dialogues,
+          promptZh: `现代都市悬疑漫画分镜画面：${cleanExcerpt}。${
+            charAppearances ? `出镜角色外貌参考：${charAppearances}。` : ''
+          }电影级构图与光影，细节清晰，画面内不要出现文字和对话框。`,
+          promptEn: `Modern Chinese urban mystery webtoon comic panel depicting: ${cleanExcerpt}. Cinematic lighting, expressive character acting, detailed background, no text or speech bubbles inside the artwork.`,
+        });
+      }
+
+      return { chapterTitle, panels };
+    };
+
+    const geminiKey = (process.env.GEMINI_API_KEY || '').trim();
+    if (geminiKey && geminiKey !== 'MY_GEMINI_API_KEY') {
+      try {
+        const ai = new GoogleGenAI({
+          apiKey: geminiKey,
+          httpOptions: {
+            headers: {
+              'User-Agent': 'aistudio-build',
+            },
+          },
+        });
+
+        const characterBibleText =
+          characterSpecs.length > 0
+            ? characterSpecs.map((c) => `- ${c.name}：${c.appearance}`).join('\n')
+            : '（无预设角色档案，请依据正文保持人物前后一致）';
+
+        const prompt = `请把下面的中文小说章节改编为正好 ${panelCount} 镜连续的彩色条漫分镜脚本。
+
+要求：
+1. 完整覆盖本章从开篇到高潮与结尾悬念的剧情节奏，每一镜都有清晰的视觉动作、构图景别、光影与环境描写。
+2. 凡是出现以下已知角色时，必须在 promptZh 和 promptEn 中保持一致的外貌、发型、衣着设定：
+${characterBibleText}
+3. promptZh 与 promptEn 是给文生图模型使用的纯画面描述（绝对不要在画面中生成文字或对白框，台词请放在 dialogues 字段里）。
+4. narration 用简练的 1-2 句中文旁白承接剧情；dialogues 提取 0-2 句最有张力的角色台词。
+5. 标题参考：${rawTitle || '请从正文提取章节标题'}。
+
+小说正文如下：
+${rawContent}`;
+
+        const response = await ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: prompt,
+          config: {
+            systemInstruction:
+              '你是资深都市悬疑条漫分镜导演，擅长把小说章节拆解为高张力、视觉连贯、可直接用于 AI 绘图的漫画分镜脚本。',
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                chapterTitle: { type: Type.STRING },
+                panels: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      title: { type: Type.STRING },
+                      shotType: { type: Type.STRING },
+                      characters: {
+                        type: Type.ARRAY,
+                        items: { type: Type.STRING },
+                      },
+                      narration: { type: Type.STRING },
+                      dialogues: {
+                        type: Type.ARRAY,
+                        items: {
+                          type: Type.OBJECT,
+                          properties: {
+                            speaker: { type: Type.STRING },
+                            text: { type: Type.STRING },
+                            position: { type: Type.STRING },
+                          },
+                        },
+                      },
+                      promptZh: { type: Type.STRING },
+                      promptEn: { type: Type.STRING },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        });
+
+        const text = (response.text || '').trim();
+        if (text) {
+          const parsed = JSON.parse(text) as {
+            chapterTitle?: string;
+            panels?: Array<Partial<StoryboardPanelPayload>>;
+          };
+
+          if (Array.isArray(parsed.panels) && parsed.panels.length > 0) {
+            const sanitizedPanels: StoryboardPanelPayload[] = parsed.panels
+              .slice(0, 16)
+              .map((p, idx) => ({
+                title: typeof p.title === 'string' && p.title.trim() ? p.title.trim() : `第 ${idx + 1} 镜`,
+                shotType:
+                  typeof p.shotType === 'string' && p.shotType.trim()
+                    ? p.shotType.trim()
+                    : '中景 · 剧情推进',
+                characters:
+                  Array.isArray(p.characters) && p.characters.length > 0
+                    ? p.characters.filter((c): c is string => typeof c === 'string' && Boolean(c.trim()))
+                    : ['主要角色'],
+                narration: typeof p.narration === 'string' ? p.narration.trim() : '',
+                dialogues: Array.isArray(p.dialogues)
+                  ? p.dialogues
+                      .filter(
+                        (d) =>
+                          Boolean(d) &&
+                          typeof d.speaker === 'string' &&
+                          typeof d.text === 'string' &&
+                          d.text.trim().length > 0,
+                      )
+                      .slice(0, 3)
+                      .map((d, dIdx) => ({
+                        speaker: d.speaker.trim(),
+                        text: d.text.trim(),
+                        position: d.position === 'right' || dIdx % 2 === 1 ? 'right' : 'left',
+                      }))
+                  : [],
+                promptZh:
+                  typeof p.promptZh === 'string' && p.promptZh.trim()
+                    ? p.promptZh.trim()
+                    : '现代都市悬疑漫画分镜场景，电影级光影与构图。',
+                promptEn:
+                  typeof p.promptEn === 'string' && p.promptEn.trim()
+                    ? p.promptEn.trim()
+                    : 'Modern Chinese urban mystery webtoon panel, cinematic lighting and composition.',
+              }));
+
+            res.json({
+              chapterTitle:
+                rawTitle ||
+                (typeof parsed.chapterTitle === 'string' && parsed.chapterTitle.trim()) ||
+                '新上传章节',
+              mode: 'ai',
+              panels: sanitizedPanels,
+            });
+            return;
+          }
+        }
+      } catch {
+        // Fallback smoothly to deterministic local storyboard splitter below
+      }
+    }
+
+    const fallback = buildFallbackPanels();
+    res.json({
+      chapterTitle: fallback.chapterTitle,
+      mode: 'local',
+      panels: fallback.panels,
     });
   });
 
@@ -496,11 +952,13 @@ async function startServer() {
         return;
       }
 
-      const images = await extractImagesFromUpstream(parsedData);
-      if (images.length === 0) {
+      const extracted = await extractImagesFromUpstream(parsedData);
+      if (extracted.length === 0) {
         res.status(502).json({ error: '生图接口未返回有效的图像数据。' });
         return;
       }
+
+      const images = await persistImagesToR2IfConfigured(extracted, 'gen');
 
       res.json({
         model: requestedModel,

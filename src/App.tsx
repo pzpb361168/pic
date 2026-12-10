@@ -1,6 +1,7 @@
 import {
   AlertCircle,
   Check,
+  Cloud,
   Copy,
   Download,
   Expand,
@@ -17,10 +18,16 @@ import { ArtworkLightbox } from './components/ArtworkLightbox';
 import { CharacterFormModal } from './components/CharacterFormModal';
 import { ComicStudio } from './components/ComicStudio';
 import { ImageEditModal, type ImageEditTarget } from './components/ImageEditModal';
-import { PROMPT_DRAW_CATEGORY_ID, PromptDrawStudio } from './components/PromptDrawStudio';
-import { TopBar } from './components/TopBar';
 import {
-  CHAPTER_ONE_PANELS,
+  PROMPT_DRAW_CATEGORY_ID,
+  PromptDrawStudio,
+  type DrawReferenceImage,
+} from './components/PromptDrawStudio';
+import { R2CloudGallery } from './components/R2CloudGallery';
+import { TopBar } from './components/TopBar';
+import { UploadChapterModal } from './components/UploadChapterModal';
+import {
+  BUILTIN_CHAPTER_ONE,
   COMIC_STYLE_PREFIX_EN,
   COMIC_STYLE_PREFIX_ZH,
 } from './data/chapter1Comic';
@@ -36,6 +43,7 @@ import type {
   ApiConfigStatus,
   CanvasSizeValue,
   CharacterProfile,
+  ComicChapter,
   ComicPanel,
   GeneratedArtwork,
   PromptLang,
@@ -44,11 +52,11 @@ import type {
 } from './types/studio';
 import {
   deleteStoredArtwork,
+  deleteStoredComicChapter,
   loadStoredArtworks,
-  loadStoredComicPanels,
-  saveAllStoredComicPanels,
+  loadStoredComicChapters,
   saveStoredArtworks,
-  saveStoredComicPanel,
+  saveStoredComicChapter,
 } from './utils/artworkStorage';
 
 const CUSTOM_CHARACTERS_STORAGE_KEY = 'inkframe_custom_characters_v1';
@@ -72,6 +80,22 @@ function loadStoredCustomCharacters(): CharacterProfile[] {
   }
 }
 
+async function ensureImageDataUrl(src: string): Promise<string> {
+  if (src.startsWith('data:image/')) return src;
+  const response = await fetch(src);
+  if (!response.ok) throw new Error('无法读取参考图片数据，请重新上传。');
+  const blob = await response.blob();
+  return await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') resolve(reader.result);
+      else reject(new Error('参考图片编码失败。'));
+    };
+    reader.onerror = () => reject(new Error('参考图片读取失败。'));
+    reader.readAsDataURL(blob);
+  });
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('draw');
   const [customCharacters, setCustomCharacters] = useState<CharacterProfile[]>(() =>
@@ -84,6 +108,7 @@ export default function App() {
 
   // Prompt Drawing Studio state
   const [drawPrompt, setDrawPrompt] = useState<string>('');
+  const [drawReferenceImages, setDrawReferenceImages] = useState<DrawReferenceImage[]>([]);
   const [drawSize, setDrawSize] = useState<CanvasSizeValue>('auto');
   const [drawQuality, setDrawQuality] = useState<QualityValue>('auto');
   const [drawCount, setDrawCount] = useState<number>(1);
@@ -103,8 +128,10 @@ export default function App() {
   const [batchCount, setBatchCount] = useState<number>(1);
   const [modelName, setModelName] = useState<string>('gpt-image-2.6');
 
-  // Chapter 1 Comic Studio state
-  const [comicPanels, setComicPanels] = useState<ComicPanel[]>(() => CHAPTER_ONE_PANELS);
+  // Multi-Chapter Comic Studio state
+  const [comicChapters, setComicChapters] = useState<ComicChapter[]>(() => [BUILTIN_CHAPTER_ONE]);
+  const [activeChapterId, setActiveChapterId] = useState<string>(BUILTIN_CHAPTER_ONE.id);
+  const [isUploadChapterOpen, setIsUploadChapterOpen] = useState<boolean>(false);
   const [comicLang, setComicLang] = useState<PromptLang>('zh');
   const [includeComicStyle, setIncludeComicStyle] = useState<boolean>(true);
   const [comicQuality, setComicQuality] = useState<QualityValue>('auto');
@@ -112,11 +139,21 @@ export default function App() {
   const [isBatchRunning, setIsBatchRunning] = useState<boolean>(false);
   const [activeBatchPanelId, setActiveBatchPanelId] = useState<string | null>(null);
   const batchCancelRef = useRef<boolean>(false);
-  const comicPanelsRef = useRef<ComicPanel[]>(comicPanels);
+  const comicChaptersRef = useRef<ComicChapter[]>(comicChapters);
+  const activeChapterIdRef = useRef<string>(activeChapterId);
 
   useEffect(() => {
-    comicPanelsRef.current = comicPanels;
-  }, [comicPanels]);
+    comicChaptersRef.current = comicChapters;
+  }, [comicChapters]);
+
+  useEffect(() => {
+    activeChapterIdRef.current = activeChapterId;
+  }, [activeChapterId]);
+
+  const activeChapter = useMemo(
+    () => comicChapters.find((c) => c.id === activeChapterId) || comicChapters[0] || BUILTIN_CHAPTER_ONE,
+    [activeChapterId, comicChapters],
+  );
 
   const [apiConfig, setApiConfig] = useState<ApiConfigStatus>({
     configured: true,
@@ -131,6 +168,7 @@ export default function App() {
   const [lightboxArtwork, setLightboxArtwork] = useState<GeneratedArtwork | null>(null);
   const [editTarget, setEditTarget] = useState<ImageEditTarget | null>(null);
   const [galleryFilter, setGalleryFilter] = useState<string>('all');
+  const [gallerySource, setGallerySource] = useState<'local' | 'r2'>('local');
 
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -176,8 +214,8 @@ export default function App() {
   }, [drawActiveId, promptDrawHistory]);
 
   const comicDoneCount = useMemo(
-    () => comicPanels.filter((p) => p.status === 'done' && p.imageSrc).length,
-    [comicPanels],
+    () => activeChapter.panels.filter((p) => p.status === 'done' && p.imageSrc).length,
+    [activeChapter],
   );
 
   const fetchApiConfig = useCallback(async () => {
@@ -212,13 +250,15 @@ export default function App() {
     let active = true;
     void Promise.all([
       loadStoredArtworks(),
-      loadStoredComicPanels(CHAPTER_ONE_PANELS),
-    ]).then(([storedArtworks, storedPanels]) => {
+      loadStoredComicChapters(BUILTIN_CHAPTER_ONE),
+    ]).then(([storedArtworks, storedChapters]) => {
       if (!active) return;
       if (storedArtworks.length > 0) {
         setArtworks(storedArtworks);
       }
-      setComicPanels(storedPanels);
+      if (storedChapters.length > 0) {
+        setComicChapters(storedChapters);
+      }
     });
     return () => {
       active = false;
@@ -316,13 +356,15 @@ export default function App() {
     }
   };
 
-  const handleUpdateComicPanel = useCallback(
-    (panelId: string, updater: (prev: ComicPanel) => ComicPanel) => {
-      setComicPanels((prev) =>
-        prev.map((p) => {
-          if (p.id !== panelId) return p;
-          const updated = updater(p);
-          void saveStoredComicPanel(updated);
+  const updateChapterById = useCallback(
+    (chapterId: string, updater: (chapter: ComicChapter) => ComicChapter, persist = true) => {
+      setComicChapters((prev) =>
+        prev.map((chapter) => {
+          if (chapter.id !== chapterId) return chapter;
+          const updated = updater(chapter);
+          if (persist) {
+            void saveStoredComicChapter(updated);
+          }
           return updated;
         }),
       );
@@ -330,18 +372,99 @@ export default function App() {
     [],
   );
 
-  const handleApplySizeToAllPanels = useCallback((size: CanvasSizeValue) => {
-    setComicPanels((prev) => {
-      const next = prev.map((p) => ({ ...p, size }));
-      void saveAllStoredComicPanels(next);
-      return next;
-    });
+  const handleChapterCreated = useCallback((chapter: ComicChapter) => {
+    setComicChapters((prev) => [...prev, chapter]);
+    void saveStoredComicChapter(chapter);
+    setActiveChapterId(chapter.id);
+    setActiveTab('comic');
   }, []);
 
+  const handleDeleteChapter = useCallback((chapterId: string) => {
+    if (chapterId === BUILTIN_CHAPTER_ONE.id) return;
+    setComicChapters((prev) => prev.filter((c) => c.id !== chapterId));
+    void deleteStoredComicChapter(chapterId);
+    setActiveChapterId((prev) => (prev === chapterId ? BUILTIN_CHAPTER_ONE.id : prev));
+  }, []);
+
+  const handleUpdateComicPanel = useCallback(
+    (panelId: string, updater: (prev: ComicPanel) => ComicPanel) => {
+      setComicChapters((prev) =>
+        prev.map((chapter) => {
+          if (!chapter.panels.some((p) => p.id === panelId)) return chapter;
+          const updatedChapter: ComicChapter = {
+            ...chapter,
+            panels: chapter.panels.map((p) => (p.id === panelId ? updater(p) : p)),
+          };
+          void saveStoredComicChapter(updatedChapter);
+          return updatedChapter;
+        }),
+      );
+    },
+    [],
+  );
+
+  const handleAddBlankPanel = useCallback(() => {
+    const chapterId = activeChapterIdRef.current;
+    updateChapterById(chapterId, (chapter) => {
+      const nextIndex = String(chapter.panels.length + 1).padStart(2, '0');
+      const newPanel: ComicPanel = {
+        id: `${chapter.id}-panel-${Date.now()}`,
+        index: nextIndex,
+        title: `新分镜 ${nextIndex}`,
+        shotType: '中景 · 剧情推进',
+        characters: ['主要角色'],
+        narration: '',
+        dialogues: [],
+        promptZh: '现代都市悬疑漫画分镜场景，电影级光影构图，画面内不出现文字和对话框。',
+        promptEn:
+          'Modern Chinese urban mystery webtoon comic panel, cinematic lighting and composition, no text or speech bubbles.',
+        size: chapter.panels[0]?.size || '1024x1365',
+        status: 'idle',
+      };
+      return {
+        ...chapter,
+        panels: [...chapter.panels, newPanel],
+      };
+    });
+  }, [updateChapterById]);
+
+  const handleDeletePanel = useCallback(
+    (panelId: string) => {
+      const chapterId = activeChapterIdRef.current;
+      updateChapterById(chapterId, (chapter) => {
+        if (chapter.panels.length <= 1) return chapter;
+        const remaining = chapter.panels
+          .filter((p) => p.id !== panelId)
+          .map((p, idx) => ({ ...p, index: String(idx + 1).padStart(2, '0') }));
+        return {
+          ...chapter,
+          panels: remaining,
+        };
+      });
+    },
+    [updateChapterById],
+  );
+
+  const handleApplySizeToAllPanels = useCallback(
+    (size: CanvasSizeValue) => {
+      const chapterId = activeChapterIdRef.current;
+      updateChapterById(chapterId, (chapter) => ({
+        ...chapter,
+        panels: chapter.panels.map((p) => ({ ...p, size })),
+      }));
+    },
+    [updateChapterById],
+  );
+
   const generateComicPanelById = useCallback(
-    async (panelId: string): Promise<'ok' | 'unconfigured' | 'error'> => {
-      const target = comicPanelsRef.current.find((p) => p.id === panelId);
-      if (!target) return 'error';
+    async (panelId: string, chapterIdOverride?: string): Promise<'ok' | 'unconfigured' | 'error'> => {
+      const targetChapter =
+        (chapterIdOverride
+          ? comicChaptersRef.current.find((c) => c.id === chapterIdOverride)
+          : comicChaptersRef.current.find((c) => c.panels.some((p) => p.id === panelId))) || null;
+
+      const target = targetChapter?.panels.find((p) => p.id === panelId);
+      if (!targetChapter || !target) return 'error';
 
       const basePrompt = (comicLang === 'zh' ? target.promptZh : target.promptEn).trim();
       if (!basePrompt) return 'error';
@@ -349,10 +472,15 @@ export default function App() {
       const styleSuffix = comicLang === 'zh' ? COMIC_STYLE_PREFIX_ZH : COMIC_STYLE_PREFIX_EN;
       const finalPrompt = includeComicStyle ? `${basePrompt}\n${styleSuffix}` : basePrompt;
 
-      setComicPanels((prev) =>
-        prev.map((p) =>
-          p.id === panelId ? { ...p, status: 'generating', errorMessage: undefined } : p,
-        ),
+      updateChapterById(
+        targetChapter.id,
+        (chapter) => ({
+          ...chapter,
+          panels: chapter.panels.map((p) =>
+            p.id === panelId ? { ...p, status: 'generating', errorMessage: undefined } : p,
+          ),
+        }),
+        false,
       );
 
       try {
@@ -375,7 +503,13 @@ export default function App() {
           size?: CanvasSizeValue;
           quality?: QualityValue;
           createdAt?: number;
-          images?: Array<{ src: string; revisedPrompt?: string }>;
+          images?: Array<{
+            src: string;
+            revisedPrompt?: string;
+            r2Key?: string;
+            r2DateGroup?: string;
+            r2PublicUrl?: string;
+          }>;
         };
 
         if (!response.ok) {
@@ -383,24 +517,34 @@ export default function App() {
           if (isUnconfigured) {
             setApiConfig((prev) => ({ ...prev, configured: false, message: data.error || null }));
           }
-          setComicPanels((prev) =>
-            prev.map((p) =>
-              p.id === panelId
-                ? { ...p, status: 'error', errorMessage: data.error || '分镜生成失败。' }
-                : p,
-            ),
+          updateChapterById(
+            targetChapter.id,
+            (chapter) => ({
+              ...chapter,
+              panels: chapter.panels.map((p) =>
+                p.id === panelId
+                  ? { ...p, status: 'error', errorMessage: data.error || '分镜生成失败。' }
+                  : p,
+              ),
+            }),
+            false,
           );
           return isUnconfigured ? 'unconfigured' : 'error';
         }
 
         const firstImg = Array.isArray(data.images) ? data.images[0] : undefined;
         if (!firstImg?.src) {
-          setComicPanels((prev) =>
-            prev.map((p) =>
-              p.id === panelId
-                ? { ...p, status: 'error', errorMessage: '接口未返回有效图像。' }
-                : p,
-            ),
+          updateChapterById(
+            targetChapter.id,
+            (chapter) => ({
+              ...chapter,
+              panels: chapter.panels.map((p) =>
+                p.id === panelId
+                  ? { ...p, status: 'error', errorMessage: '接口未返回有效图像。' }
+                  : p,
+              ),
+            }),
+            false,
           );
           return 'error';
         }
@@ -412,8 +556,14 @@ export default function App() {
           status: 'done',
           errorMessage: undefined,
         };
-        setComicPanels((prev) => prev.map((p) => (p.id === panelId ? updatedPanel : p)));
-        void saveStoredComicPanel(updatedPanel);
+        updateChapterById(
+          targetChapter.id,
+          (chapter) => ({
+            ...chapter,
+            panels: chapter.panels.map((p) => (p.id === panelId ? updatedPanel : p)),
+          }),
+          true,
+        );
 
         const createdAt = data.createdAt || Date.now();
         const newArtwork: GeneratedArtwork = {
@@ -422,37 +572,52 @@ export default function App() {
           prompt: finalPrompt,
           revisedPrompt: firstImg.revisedPrompt,
           characterId: 'comic',
-          characterName: `第 ${target.index} 镜 · ${target.title}`,
+          characterName: `${targetChapter.title} · 第 ${target.index} 镜 ${target.title}`,
           model: data.model || comicModel,
           size: data.size || target.size,
           quality: data.quality || comicQuality,
           createdAt,
+          r2Key: firstImg.r2Key,
+          r2DateGroup: firstImg.r2DateGroup,
+          r2PublicUrl: firstImg.r2PublicUrl,
         };
         setArtworks((prev) => [newArtwork, ...prev]);
         void saveStoredArtworks([newArtwork]);
         setApiConfig((prev) => ({ ...prev, configured: true, message: null }));
         return 'ok';
       } catch {
-        setComicPanels((prev) =>
-          prev.map((p) =>
-            p.id === panelId
-              ? { ...p, status: 'error', errorMessage: '网络异常，无法连接生图服务。' }
-              : p,
-          ),
+        updateChapterById(
+          targetChapter.id,
+          (chapter) => ({
+            ...chapter,
+            panels: chapter.panels.map((p) =>
+              p.id === panelId
+                ? { ...p, status: 'error', errorMessage: '网络异常，无法连接生图服务。' }
+                : p,
+            ),
+          }),
+          false,
         );
         return 'error';
       }
     },
-    [apiConfig.defaultModel, comicLang, comicModel, comicQuality, includeComicStyle],
+    [apiConfig.defaultModel, comicLang, comicModel, comicQuality, includeComicStyle, updateChapterById],
   );
 
   const handleGenerateAllComicPanels = useCallback(async () => {
     if (isBatchRunning) return;
 
-    const allDone = comicPanelsRef.current.every((p) => p.status === 'done' && p.imageSrc);
+    const currentChapter =
+      comicChaptersRef.current.find((c) => c.id === activeChapterIdRef.current) ||
+      comicChaptersRef.current[0];
+    if (!currentChapter) return;
+
+    const allDone = currentChapter.panels.every((p) => p.status === 'done' && p.imageSrc);
     const queue = allDone
-      ? comicPanelsRef.current.map((p) => p.id)
-      : comicPanelsRef.current.filter((p) => !p.imageSrc || p.status !== 'done').map((p) => p.id);
+      ? currentChapter.panels.map((p) => p.id)
+      : currentChapter.panels
+          .filter((p) => !p.imageSrc || p.status !== 'done')
+          .map((p) => p.id);
 
     if (queue.length === 0) return;
 
@@ -462,7 +627,7 @@ export default function App() {
     for (const panelId of queue) {
       if (batchCancelRef.current) break;
       setActiveBatchPanelId(panelId);
-      const result = await generateComicPanelById(panelId);
+      const result = await generateComicPanelById(panelId, currentChapter.id);
       if (result === 'unconfigured') {
         break;
       }
@@ -507,7 +672,13 @@ export default function App() {
         size?: CanvasSizeValue;
         quality?: QualityValue;
         createdAt?: number;
-        images?: Array<{ src: string; revisedPrompt?: string }>;
+        images?: Array<{
+          src: string;
+          revisedPrompt?: string;
+          r2Key?: string;
+          r2DateGroup?: string;
+          r2PublicUrl?: string;
+        }>;
       };
 
       if (!response.ok) {
@@ -537,6 +708,9 @@ export default function App() {
         size: data.size || canvasSize,
         quality: data.quality || quality,
         createdAt: createdBase + idx,
+        r2Key: img.r2Key,
+        r2DateGroup: img.r2DateGroup,
+        r2PublicUrl: img.r2PublicUrl,
       }));
 
       setArtworks((prev) => [...createdArtworks, ...prev]);
@@ -575,17 +749,40 @@ export default function App() {
       setDrawError(null);
 
       try {
-        const response = await fetch('/api/images/generate', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            prompt: finalPrompt,
-            model: drawModel.trim() || apiConfig.defaultModel || 'gpt-image-2.6',
-            size: drawSize,
-            quality: drawQuality,
-            n: drawCount,
-          }),
-        });
+        const hasRefs = drawReferenceImages.length > 0;
+        let response: Response;
+
+        if (hasRefs) {
+          const refDataUrls = await Promise.all(
+            drawReferenceImages.map((item) => ensureImageDataUrl(item.src)),
+          );
+          response = await fetch('/api/images/edit', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              imageDataUrl: refDataUrls[0],
+              referenceImageDataUrls: refDataUrls.slice(1),
+              prompt: finalPrompt,
+              model: drawModel.trim() || apiConfig.defaultModel || 'gpt-image-2.6',
+              size: drawSize,
+              quality: drawQuality,
+              n: drawCount,
+              kind: 'gen',
+            }),
+          });
+        } else {
+          response = await fetch('/api/images/generate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              prompt: finalPrompt,
+              model: drawModel.trim() || apiConfig.defaultModel || 'gpt-image-2.6',
+              size: drawSize,
+              quality: drawQuality,
+              n: drawCount,
+            }),
+          });
+        }
 
         const data = (await response.json()) as {
           error?: string;
@@ -594,7 +791,13 @@ export default function App() {
           size?: CanvasSizeValue;
           quality?: QualityValue;
           createdAt?: number;
-          images?: Array<{ src: string; revisedPrompt?: string }>;
+          images?: Array<{
+            src: string;
+            revisedPrompt?: string;
+            r2Key?: string;
+            r2DateGroup?: string;
+            r2PublicUrl?: string;
+          }>;
         };
 
         if (!response.ok) {
@@ -624,19 +827,34 @@ export default function App() {
           size: data.size || drawSize,
           quality: data.quality || drawQuality,
           createdAt: createdBase + idx,
+          r2Key: img.r2Key,
+          r2DateGroup: img.r2DateGroup,
+          r2PublicUrl: img.r2PublicUrl,
         }));
 
         setArtworks((prev) => [...createdArtworks, ...prev]);
         void saveStoredArtworks(createdArtworks);
         setDrawActiveId(createdArtworks[0].id);
         setApiConfig((prev) => ({ ...prev, configured: true, message: null }));
-      } catch {
-        setDrawError('网络请求异常，请确认服务正在运行并稍后重试。');
+      } catch (err: unknown) {
+        setDrawError(
+          err instanceof Error && err.message
+            ? err.message
+            : '网络请求异常，请确认服务正在运行并稍后重试。',
+        );
       } finally {
         setIsDrawing(false);
       }
     },
-    [apiConfig.defaultModel, drawCount, drawModel, drawPrompt, drawQuality, drawSize],
+    [
+      apiConfig.defaultModel,
+      drawCount,
+      drawModel,
+      drawPrompt,
+      drawQuality,
+      drawReferenceImages,
+      drawSize,
+    ],
   );
 
   const handleTopBarPrimaryAction = () => {
@@ -665,7 +883,7 @@ export default function App() {
         onPrimaryAction={handleTopBarPrimaryAction}
         artworkCount={artworks.length}
         comicDoneCount={comicDoneCount}
-        comicTotalCount={comicPanels.length}
+        comicTotalCount={activeChapter.panels.length}
         isBusy={isDrawing || isGenerating || isBatchRunning}
       />
 
@@ -714,6 +932,8 @@ export default function App() {
           <PromptDrawStudio
             prompt={drawPrompt}
             onPromptChange={setDrawPrompt}
+            referenceImages={drawReferenceImages}
+            onReferenceImagesChange={setDrawReferenceImages}
             size={drawSize}
             onSizeChange={setDrawSize}
             quality={drawQuality}
@@ -749,13 +969,19 @@ export default function App() {
           />
         )}
 
-        {/* TAB 0: CHAPTER 1 COMIC STUDIO */}
+        {/* TAB 0: MULTI-CHAPTER COMIC STUDIO */}
         {activeTab === 'comic' && (
           <ComicStudio
-            panels={comicPanels}
+            chapters={comicChapters}
+            activeChapter={activeChapter}
+            onSelectChapter={setActiveChapterId}
+            onOpenUploadChapter={() => setIsUploadChapterOpen(true)}
+            onDeleteChapter={handleDeleteChapter}
             onUpdatePanel={handleUpdateComicPanel}
+            onAddBlankPanel={handleAddBlankPanel}
+            onDeletePanel={handleDeletePanel}
             onGenerateSinglePanel={async (id) => {
-              await generateComicPanelById(id);
+              await generateComicPanelById(id, activeChapter.id);
             }}
             onGenerateAllPanels={handleGenerateAllComicPanels}
             onStopBatch={handleStopBatch}
@@ -775,7 +1001,7 @@ export default function App() {
               if (!panel.imageSrc) return;
               setEditTarget({
                 imageSrc: panel.imageSrc,
-                label: `第 ${panel.index} 镜 · ${panel.title}`,
+                label: `${activeChapter.title} · 第 ${panel.index} 镜 ${panel.title}`,
                 characterId: 'comic',
                 comicPanelId: panel.id,
               });
@@ -1438,11 +1664,36 @@ export default function App() {
         {activeTab === 'gallery' && (
           <section className="space-y-8">
             <div className="flex flex-col justify-between gap-4 border-b border-[#E5E5E1] pb-6 md:flex-row md:items-end">
-              <div className="space-y-1.5">
-                <div className="flex flex-wrap items-center gap-4">
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center gap-3">
                   <h1 className="font-display text-3xl font-bold tracking-tight text-[#141416]">
                     作品画廊
                   </h1>
+                  <div className="inline-flex items-center rounded-lg bg-[#EAEAE6] p-1">
+                    <button
+                      type="button"
+                      onClick={() => setGallerySource('local')}
+                      className={`rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                        gallerySource === 'local'
+                          ? 'bg-white text-[#141416] shadow-xs'
+                          : 'text-[#66666D] hover:text-[#141416]'
+                      }`}
+                    >
+                      创作记录
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setGallerySource('r2')}
+                      className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                        gallerySource === 'r2'
+                          ? 'bg-white text-[#141416] shadow-xs'
+                          : 'text-[#66666D] hover:text-[#141416]'
+                      }`}
+                    >
+                      <Cloud className="h-3.5 w-3.5" />
+                      R2 云端按日归档
+                    </button>
+                  </div>
                   <button
                     type="button"
                     onClick={() =>
@@ -1458,79 +1709,113 @@ export default function App() {
                   </button>
                 </div>
                 <p className="text-sm text-[#66666D]">
-                  已本地自动保存{' '}
-                  <span className="font-mono tabular-nums text-[#141416]">{artworks.length}</span>{' '}
-                  张作品，刷新页面不会丢失，支持按分类筛选、局部改图与原图下载。
+                  {apiConfig.r2Configured ? (
+                    <>
+                      已开启 Cloudflare R2 自动归档（
+                      <span className="font-mono text-xs text-[#141416]">
+                        {apiConfig.r2Prefix || 'images'}/年/月/日/
+                      </span>
+                      ），当前本地索引{' '}
+                      <span className="font-mono tabular-nums text-[#141416]">
+                        {artworks.length}
+                      </span>{' '}
+                      张作品。
+                    </>
+                  ) : (
+                    <>
+                      已本地自动保存{' '}
+                      <span className="font-mono tabular-nums text-[#141416]">
+                        {artworks.length}
+                      </span>{' '}
+                      张作品，在 Secrets 配置 R2 后可自动按年月日同步至云端对象存储。
+                    </>
+                  )}
                 </p>
               </div>
 
-              <div className="flex flex-wrap items-center gap-1 rounded-lg bg-[#EAEAE6] p-1">
-                <button
-                  type="button"
-                  onClick={() => setGalleryFilter('all')}
-                  className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                    galleryFilter === 'all'
-                      ? 'bg-white text-[#141416] shadow-xs'
-                      : 'text-[#66666D] hover:text-[#141416]'
-                  }`}
-                >
-                  全部
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setGalleryFilter(PROMPT_DRAW_CATEGORY_ID)}
-                  className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                    galleryFilter === PROMPT_DRAW_CATEGORY_ID
-                      ? 'bg-white text-[#141416] shadow-xs'
-                      : 'text-[#66666D] hover:text-[#141416]'
-                  }`}
-                >
-                  提示词画图
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setGalleryFilter('comic')}
-                  className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                    galleryFilter === 'comic'
-                      ? 'bg-white text-[#141416] shadow-xs'
-                      : 'text-[#66666D] hover:text-[#141416]'
-                  }`}
-                >
-                  第一章漫画
-                </button>
-                {characters.map((char) => (
+              {gallerySource === 'local' && (
+                <div className="flex flex-wrap items-center gap-1 rounded-lg bg-[#EAEAE6] p-1">
                   <button
-                    key={char.id}
                     type="button"
-                    onClick={() => setGalleryFilter(char.id)}
+                    onClick={() => setGalleryFilter('all')}
                     className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                      galleryFilter === char.id
+                      galleryFilter === 'all'
                         ? 'bg-white text-[#141416] shadow-xs'
                         : 'text-[#66666D] hover:text-[#141416]'
                     }`}
                   >
-                    {char.name}
+                    全部
                   </button>
-                ))}
-                <button
-                  type="button"
-                  onClick={() => setGalleryFilter(FREEFORM_CHARACTER_ID)}
-                  className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                    galleryFilter === FREEFORM_CHARACTER_ID
-                      ? 'bg-white text-[#141416] shadow-xs'
-                      : 'text-[#66666D] hover:text-[#141416]'
-                  }`}
-                >
-                  自由创作
-                </button>
-              </div>
+                  <button
+                    type="button"
+                    onClick={() => setGalleryFilter(PROMPT_DRAW_CATEGORY_ID)}
+                    className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                      galleryFilter === PROMPT_DRAW_CATEGORY_ID
+                        ? 'bg-white text-[#141416] shadow-xs'
+                        : 'text-[#66666D] hover:text-[#141416]'
+                    }`}
+                  >
+                    提示词画图
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setGalleryFilter('comic')}
+                    className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                      galleryFilter === 'comic'
+                        ? 'bg-white text-[#141416] shadow-xs'
+                        : 'text-[#66666D] hover:text-[#141416]'
+                    }`}
+                  >
+                    章节漫画
+                  </button>
+                  {characters.map((char) => (
+                    <button
+                      key={char.id}
+                      type="button"
+                      onClick={() => setGalleryFilter(char.id)}
+                      className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                        galleryFilter === char.id
+                          ? 'bg-white text-[#141416] shadow-xs'
+                          : 'text-[#66666D] hover:text-[#141416]'
+                      }`}
+                    >
+                      {char.name}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => setGalleryFilter(FREEFORM_CHARACTER_ID)}
+                    className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                      galleryFilter === FREEFORM_CHARACTER_ID
+                        ? 'bg-white text-[#141416] shadow-xs'
+                        : 'text-[#66666D] hover:text-[#141416]'
+                    }`}
+                  >
+                    自由创作
+                  </button>
+                </div>
+              )}
             </div>
 
-            {filteredGalleryArtworks.length === 0 ? (
+            {gallerySource === 'r2' ? (
+              <R2CloudGallery
+                r2Configured={Boolean(apiConfig.r2Configured)}
+                r2Bucket={apiConfig.r2Bucket}
+                r2Prefix={apiConfig.r2Prefix}
+                onOpenLightbox={setLightboxArtwork}
+                onEditCloudImage={(item) =>
+                  setEditTarget({
+                    imageSrc: item.src,
+                    label: item.key.split('/').pop() || 'R2 云端图片',
+                    characterId: FREEFORM_CHARACTER_ID,
+                  })
+                }
+              />
+            ) : filteredGalleryArtworks.length === 0 ? (
               <div className="flex flex-col items-center justify-center rounded-2xl border border-[#E5E5E1] bg-white px-6 py-20 text-center">
                 <p className="font-display text-xl font-bold text-[#141416]">暂无已生成的作品</p>
                 <p className="mt-2 max-w-md text-sm text-[#66666D]">
-                  前往「章节漫画」一键绘制《第一章 邀请函》全 10 镜条漫，或在「单图创作」中为单个角色生成立绘。
+                  前往「章节漫画」上传小说章节并一键绘制整章条漫，或在「提示词画图」「角色生图」中创作单张作品。
                 </p>
                 <button
                   type="button"
@@ -1564,8 +1849,9 @@ export default function App() {
                         <div className="truncate text-sm font-semibold text-[#141416]">
                           {art.characterName}
                         </div>
-                        <div className="mt-0.5 font-mono text-[11px] tabular-nums text-[#77777F]">
+                        <div className="mt-0.5 truncate font-mono text-[11px] tabular-nums text-[#77777F]">
                           {art.size} · {art.model}
+                          {art.r2DateGroup ? ` · R2 ${art.r2DateGroup}` : ''}
                         </div>
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0">
@@ -1654,6 +1940,13 @@ export default function App() {
         nextIndex={nextCustomIndex}
         onClose={() => setIsAddModalOpen(false)}
         onCreate={handleCreateCustomCharacter}
+      />
+
+      <UploadChapterModal
+        open={isUploadChapterOpen}
+        characters={characters}
+        onClose={() => setIsUploadChapterOpen(false)}
+        onChapterCreated={handleChapterCreated}
       />
     </div>
   );

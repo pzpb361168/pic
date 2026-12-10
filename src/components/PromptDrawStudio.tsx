@@ -5,12 +5,21 @@ import {
   Download,
   Eraser,
   Expand,
+  ImagePlus,
   Loader2,
   RefreshCw,
   Upload,
   Wand2,
+  X,
 } from 'lucide-react';
-import { useRef, useState, type KeyboardEvent } from 'react';
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type DragEvent,
+  type KeyboardEvent,
+} from 'react';
 import { QUALITY_OPTIONS, SIZE_OPTIONS } from '../data/characters';
 import type {
   CanvasSizeValue,
@@ -24,6 +33,36 @@ interface StylePreset {
   id: string;
   label: string;
   suffix: string;
+}
+
+export interface DrawReferenceImage {
+  id: string;
+  src: string;
+  name: string;
+}
+
+const MAX_REFERENCE_IMAGES = 4;
+const MAX_FILE_BYTES = 10 * 1024 * 1024;
+const ALLOWED_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+
+function readImageFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    if (!ALLOWED_MIME_TYPES.has(file.type)) {
+      reject(new Error('仅支持 PNG、JPG 或 WebP 格式的参考图片。'));
+      return;
+    }
+    if (file.size > MAX_FILE_BYTES) {
+      reject(new Error('单张参考图片不能超过 10 MB。'));
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') resolve(reader.result);
+      else reject(new Error('读取参考图片失败，请重试。'));
+    };
+    reader.onerror = () => reject(new Error('读取参考图片失败，请重试。'));
+    reader.readAsDataURL(file);
+  });
 }
 
 const STYLE_PRESETS: StylePreset[] = [
@@ -77,6 +116,8 @@ const SAMPLE_PROMPTS = [
 interface PromptDrawStudioProps {
   prompt: string;
   onPromptChange: (val: string) => void;
+  referenceImages: DrawReferenceImage[];
+  onReferenceImagesChange: (next: DrawReferenceImage[]) => void;
   size: CanvasSizeValue;
   onSizeChange: (val: CanvasSizeValue) => void;
   quality: QualityValue;
@@ -101,6 +142,8 @@ interface PromptDrawStudioProps {
 export function PromptDrawStudio({
   prompt,
   onPromptChange,
+  referenceImages,
+  onReferenceImagesChange,
   size,
   onSizeChange,
   quality,
@@ -123,12 +166,100 @@ export function PromptDrawStudio({
 }: PromptDrawStudioProps) {
   const [selectedStyleId, setSelectedStyleId] = useState<string>('none');
   const [copiedPrompt, setCopiedPrompt] = useState<boolean>(false);
+  const [refUploadError, setRefUploadError] = useState<string | null>(null);
+  const [isDraggingRef, setIsDraggingRef] = useState<boolean>(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const refFileInputRef = useRef<HTMLInputElement | null>(null);
+  const referenceImagesRef = useRef<DrawReferenceImage[]>(referenceImages);
+
+  useEffect(() => {
+    referenceImagesRef.current = referenceImages;
+  }, [referenceImages]);
 
   const selectedStyle =
     STYLE_PRESETS.find((s) => s.id === selectedStyleId) || STYLE_PRESETS[0];
   const activeSizeOption =
     SIZE_OPTIONS.find((opt) => opt.value === size) || SIZE_OPTIONS[0];
+
+  const addReferenceFiles = async (fileList: FileList | File[]) => {
+    setRefUploadError(null);
+    const files = Array.from(fileList);
+    if (files.length === 0) return;
+
+    const current = referenceImagesRef.current;
+    const remaining = MAX_REFERENCE_IMAGES - current.length;
+    if (remaining <= 0) {
+      setRefUploadError(`最多上传 ${MAX_REFERENCE_IMAGES} 张参考图，请先删除不需要的图片。`);
+      return;
+    }
+
+    const toProcess = files.slice(0, remaining);
+    try {
+      const urls = await Promise.all(toProcess.map((file) => readImageFileAsDataUrl(file)));
+      const added: DrawReferenceImage[] = urls.map((src, idx) => ({
+        id: `draw-ref-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+        src,
+        name: toProcess[idx]?.name || `参考图 ${current.length + idx + 1}`,
+      }));
+      onReferenceImagesChange([...current, ...added].slice(0, MAX_REFERENCE_IMAGES));
+      if (files.length > remaining) {
+        setRefUploadError(`最多支持 ${MAX_REFERENCE_IMAGES} 张参考图，已自动添加前 ${remaining} 张。`);
+      }
+    } catch (err: unknown) {
+      setRefUploadError(err instanceof Error ? err.message : '读取参考图片失败。');
+    }
+  };
+
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      if (document.querySelector('[role="dialog"]')) return;
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      const imageFiles: File[] = [];
+      for (const item of Array.from(items)) {
+        if (item.kind === 'file' && item.type.startsWith('image/')) {
+          const file = item.getAsFile();
+          if (file) imageFiles.push(file);
+        }
+      }
+      if (imageFiles.length === 0) return;
+      e.preventDefault();
+      void addReferenceFiles(imageFiles);
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  });
+
+  const handleRefFileChange = (e: ChangeEvent<HTMLInputElement>) => {
+    if (e.target.files && e.target.files.length > 0) {
+      void addReferenceFiles(e.target.files);
+    }
+    e.target.value = '';
+  };
+
+  const handleRefDrop = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsDraggingRef(false);
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      void addReferenceFiles(e.dataTransfer.files);
+    }
+  };
+
+  const handleUseArtworkAsReference = (artwork: GeneratedArtwork) => {
+    setRefUploadError(null);
+    if (referenceImages.length >= MAX_REFERENCE_IMAGES) {
+      setRefUploadError(`参考图已满（最多 ${MAX_REFERENCE_IMAGES} 张），请先移除一张再添加。`);
+      return;
+    }
+    onReferenceImagesChange([
+      ...referenceImages,
+      {
+        id: `draw-ref-art-${Date.now()}`,
+        src: artwork.src,
+        name: artwork.characterName || '历史成图',
+      },
+    ]);
+  };
 
   const handleSelectStyle = (style: StylePreset) => {
     setSelectedStyleId(style.id);
@@ -180,7 +311,7 @@ export function PromptDrawStudio({
               提示词画图
             </h1>
             <p className="mt-1 text-xs text-[#66666D]">
-              输入你想画的画面描述，按 Ctrl / Cmd + Enter 即可快速出图
+              输入画面描述并可上传参考图，按 Ctrl / Cmd + Enter 快速出图
             </p>
           </div>
           <button
@@ -222,11 +353,15 @@ export function PromptDrawStudio({
           <textarea
             id="draw-prompt-input"
             ref={textareaRef}
-            rows={6}
+            rows={5}
             value={prompt}
             onChange={(e) => onPromptChange(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder="例如：一只戴着红色墨镜的猫站在雨夜霓虹街头，电影特写镜头，毛发清晰细腻…"
+            placeholder={
+              referenceImages.length > 0
+                ? '结合下方参考图描述你想生成的画面，例如：保持图1人物外貌与服装，坐在雨夜咖啡馆窗边…'
+                : '例如：一只戴着红色墨镜的猫站在雨夜霓虹街头，电影特写镜头，毛发清晰细腻…'
+            }
             className="w-full resize-y rounded-xl border border-[#DCDCD8] bg-[#FAFAF8] px-3.5 py-3 text-sm leading-relaxed text-[#141416] outline-none transition-colors focus:border-[#141416] focus:bg-white"
           />
 
@@ -246,6 +381,121 @@ export function PromptDrawStudio({
               ))}
             </div>
           </div>
+        </div>
+
+        <hr className="border-[#EEEEEA]" />
+
+        {/* Reference Images Upload (Optional, up to 4) */}
+        <div className="space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-baseline gap-2">
+              <span className="text-sm font-semibold text-[#141416]">参考图（可选）</span>
+              <span className="font-mono text-[11px] tabular-nums text-[#77777F]">
+                {referenceImages.length}/{MAX_REFERENCE_IMAGES}
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              {referenceImages.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onReferenceImagesChange([]);
+                    setRefUploadError(null);
+                  }}
+                  className="text-xs text-[#77777F] transition-colors hover:text-[#C83E2B]"
+                >
+                  清空
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => refFileInputRef.current?.click()}
+                disabled={referenceImages.length >= MAX_REFERENCE_IMAGES}
+                className="inline-flex items-center gap-1 rounded-md border border-[#DCDCD8] bg-[#FAFAF8] px-2.5 py-1 text-xs font-medium text-[#141416] transition-colors hover:border-[#141416] hover:bg-white disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <ImagePlus className="h-3.5 w-3.5" />
+                上传参考图
+              </button>
+            </div>
+            <input
+              ref={refFileInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              multiple
+              onChange={handleRefFileChange}
+              className="hidden"
+            />
+          </div>
+
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              setIsDraggingRef(true);
+            }}
+            onDragLeave={() => setIsDraggingRef(false)}
+            onDrop={handleRefDrop}
+            className={`rounded-xl border p-3 transition-colors ${
+              isDraggingRef
+                ? 'border-[#C83E2B] bg-[#C83E2B]/5'
+                : 'border-dashed border-[#D6D6D0] bg-[#FAFAF8]'
+            }`}
+          >
+            {referenceImages.length === 0 ? (
+              <button
+                type="button"
+                onClick={() => refFileInputRef.current?.click()}
+                className="flex w-full items-center justify-center gap-2 py-2.5 text-left transition-colors hover:text-[#141416]"
+              >
+                <ImagePlus className="h-4 w-4 shrink-0 text-[#82828A]" />
+                <span className="text-xs text-[#66666D]">
+                  上传人物、构图或画风参考图（支持多选、拖拽或 Ctrl+V 粘贴）
+                </span>
+              </button>
+            ) : (
+              <div className="grid grid-cols-4 gap-2">
+                {referenceImages.map((item, idx) => (
+                  <div
+                    key={item.id}
+                    className="relative aspect-square overflow-hidden rounded-lg border border-[#DCDCD8] bg-[#141416]"
+                  >
+                    <img
+                      src={item.src}
+                      alt={item.name}
+                      className="h-full w-full object-cover"
+                    />
+                    <span className="absolute bottom-1 left-1 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[10px] font-medium text-white">
+                      图 {idx + 1}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onReferenceImagesChange(referenceImages.filter((r) => r.id !== item.id))
+                      }
+                      aria-label={`移除图 ${idx + 1}`}
+                      className="absolute top-1 right-1 flex h-5 w-5 items-center justify-center rounded-full bg-black/75 text-white transition-colors hover:bg-[#C83E2B]"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                ))}
+
+                {referenceImages.length < MAX_REFERENCE_IMAGES && (
+                  <button
+                    type="button"
+                    onClick={() => refFileInputRef.current?.click()}
+                    className="flex aspect-square flex-col items-center justify-center gap-1 rounded-lg border border-dashed border-[#C8C8C2] bg-white text-[#66666D] transition-colors hover:border-[#141416] hover:text-[#141416]"
+                  >
+                    <ImagePlus className="h-4 w-4" />
+                    <span className="text-[11px]">继续添加</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          {refUploadError && (
+            <p className="text-xs text-[#A32E1E]">{refUploadError}</p>
+          )}
         </div>
 
         <hr className="border-[#EEEEEA]" />
@@ -392,7 +642,11 @@ export function PromptDrawStudio({
           className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[#C83E2B] px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-[#B23524] disabled:cursor-not-allowed disabled:opacity-65"
         >
           {isGenerating && <Loader2 className="h-4 w-4 animate-spin" />}
-          {isGenerating ? '正在绘制图像…' : '开始画图'}
+          {isGenerating
+            ? '正在绘制图像…'
+            : referenceImages.length > 0
+              ? `结合 ${referenceImages.length} 张参考图开始画图`
+              : '开始画图'}
         </button>
       </section>
 
@@ -428,7 +682,7 @@ export function PromptDrawStudio({
                       {activeSizeOption.label} ({activeSizeOption.ratioLabel})
                     </span>
                     <span aria-hidden="true">·</span>
-                    <span className="font-sans">结果自动保存至浏览器本地</span>
+                    <span className="font-sans">支持纯文字或上传参考图生图</span>
                   </>
                 )}
               </div>
@@ -436,6 +690,14 @@ export function PromptDrawStudio({
 
             {activeArtwork && (
               <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleUseArtworkAsReference(activeArtwork)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#DCDCD8] px-3 py-1.5 text-xs font-medium text-[#141416] transition-colors hover:bg-[#F3F3F0] whitespace-nowrap"
+                >
+                  <ImagePlus className="h-3.5 w-3.5" />
+                  设为参考图
+                </button>
                 <button
                   type="button"
                   onClick={() => onEditArtwork(activeArtwork)}
@@ -472,7 +734,9 @@ export function PromptDrawStudio({
               >
                 <Loader2 className="h-7 w-7 animate-spin text-[#C83E2B]" />
                 <p className="mt-4 font-display text-lg font-semibold text-[#141416]">
-                  正在按你的提示词绘制
+                  {referenceImages.length > 0
+                    ? `正在参考 ${referenceImages.length} 张图片绘制`
+                    : '正在按你的提示词绘制'}
                 </p>
                 <p className="mt-1.5 font-mono text-xs tabular-nums text-[#77777F]">
                   {model} · {size} · {count} 张
@@ -494,7 +758,7 @@ export function PromptDrawStudio({
                   输入提示词，即刻成画
                 </p>
                 <p className="text-sm leading-relaxed text-[#52525B]">
-                  在左侧输入任何场景、人物、物体或艺术风格描述，点击「开始画图」即可生成高清图像。生成后支持一键局部改图、下载原图，并自动保存在本地历史中。
+                  在左侧输入任何场景、人物或风格描述，还可上传 1～4 张参考图保持角色或构图一致。生成结果自动保存在本地画廊并同步至已配置的云端 R2。
                 </p>
               </div>
             )}

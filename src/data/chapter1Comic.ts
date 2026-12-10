@@ -1,5 +1,6 @@
-import type { ComicPanel } from '../types/studio';
+import type { ComicChapter, ComicPanel } from '../types/studio';
 
+export const CHAPTER_ONE_ID = 'chapter-01-invitation';
 export const CHAPTER_ONE_TITLE = '第一章 邀请函';
 export const CHAPTER_ONE_SUBTITLE = '都市悬疑条漫改编 · 全 10 镜分镜脚本';
 export const CHAPTER_ONE_MD_PATH = '/assets/aistudio/novels____________________fc728c95.md';
@@ -187,3 +188,14 @@ export const CHAPTER_ONE_PANELS: ComicPanel[] = [
     status: 'idle',
   },
 ];
+
+export const BUILTIN_CHAPTER_ONE: ComicChapter = {
+  id: CHAPTER_ONE_ID,
+  title: CHAPTER_ONE_TITLE,
+  subtitle: CHAPTER_ONE_SUBTITLE,
+  sourceFilePath: CHAPTER_ONE_MD_PATH,
+  panels: CHAPTER_ONE_PANELS,
+  createdAt: 1,
+  isBuiltin: true,
+};
+

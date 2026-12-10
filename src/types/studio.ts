@@ -43,6 +43,9 @@ export interface GeneratedArtwork {
   size: CanvasSizeValue;
   quality: QualityValue;
   createdAt: number;
+  r2Key?: string;
+  r2DateGroup?: string;
+  r2PublicUrl?: string;
 }
 
 export interface ApiConfigStatus {
@@ -50,6 +53,18 @@ export interface ApiConfigStatus {
   defaultModel: string;
   endpointHost: string | null;
   message: string | null;
+  r2Configured?: boolean;
+  r2Bucket?: string | null;
+  r2Prefix?: string;
+}
+
+export interface R2CloudImageItem {
+  key: string;
+  dateGroup: string;
+  size: number;
+  lastModified: number;
+  src: string;
+  publicUrl: string | null;
 }
 
 export interface SizeOption {
@@ -82,3 +97,15 @@ export interface ComicPanel {
   status: 'idle' | 'generating' | 'done' | 'error';
   errorMessage?: string;
 }
+
+export interface ComicChapter {
+  id: string;
+  title: string;
+  subtitle: string;
+  sourceText?: string;
+  sourceFilePath?: string;
+  panels: ComicPanel[];
+  createdAt: number;
+  isBuiltin?: boolean;
+}
+

@@ -1,9 +1,10 @@
-import type { ComicPanel, GeneratedArtwork } from '../types/studio';
+import type { ComicChapter, ComicPanel, GeneratedArtwork } from '../types/studio';
 
 const DB_NAME = 'inkframe_studio_db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const ARTWORKS_STORE = 'artworks';
 const COMIC_PANELS_STORE = 'comic_panels';
+const COMIC_CHAPTERS_STORE = 'comic_chapters';
 
 function openDatabase(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -22,11 +23,22 @@ function openDatabase(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(COMIC_PANELS_STORE)) {
         db.createObjectStore(COMIC_PANELS_STORE, { keyPath: 'id' });
       }
+      if (!db.objectStoreNames.contains(COMIC_CHAPTERS_STORE)) {
+        db.createObjectStore(COMIC_CHAPTERS_STORE, { keyPath: 'id' });
+      }
     };
 
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error || new Error('Failed to open IndexedDB'));
   });
+}
+
+function normalizePanel(panel: ComicPanel): ComicPanel {
+  return {
+    ...panel,
+    status: panel.imageSrc ? 'done' : 'idle',
+    errorMessage: undefined,
+  };
 }
 
 export async function loadStoredArtworks(): Promise<GeneratedArtwork[]> {
@@ -96,30 +108,69 @@ export async function loadStoredComicPanels(defaults: ComicPanel[]): Promise<Com
     return defaults.map((def) => {
       const saved = storedMap.get(def.id);
       if (!saved) return def;
-      return {
-        ...def,
-        ...saved,
-        // Never restore a stuck "generating" state after reload
-        status: saved.imageSrc ? 'done' : 'idle',
-        errorMessage: undefined,
-      };
+      return normalizePanel({ ...def, ...saved });
     });
   } catch {
     return defaults;
   }
 }
 
-export async function saveStoredComicPanel(panel: ComicPanel): Promise<void> {
+export async function loadStoredComicChapters(
+  builtinChapter: ComicChapter,
+): Promise<ComicChapter[]> {
   try {
     const db = await openDatabase();
-    const toStore: ComicPanel = {
-      ...panel,
-      status: panel.imageSrc ? 'done' : 'idle',
-      errorMessage: undefined,
+    const storedChapters = await new Promise<ComicChapter[]>((resolve, reject) => {
+      const tx = db.transaction(COMIC_CHAPTERS_STORE, 'readonly');
+      const req = tx.objectStore(COMIC_CHAPTERS_STORE).getAll();
+      req.onsuccess = () =>
+        resolve(Array.isArray(req.result) ? (req.result as ComicChapter[]) : []);
+      req.onerror = () => reject(req.error);
+    });
+
+    // Backward compatibility: merge legacy v1 Chapter 1 panels if chapter 1 wasn't stored yet in v2 store
+    const savedBuiltin = storedChapters.find((c) => c.id === builtinChapter.id);
+    let resolvedBuiltin: ComicChapter;
+    if (savedBuiltin) {
+      resolvedBuiltin = {
+        ...builtinChapter,
+        ...savedBuiltin,
+        panels: Array.isArray(savedBuiltin.panels)
+          ? savedBuiltin.panels.map(normalizePanel)
+          : builtinChapter.panels,
+      };
+    } else {
+      const migratedPanels = await loadStoredComicPanels(builtinChapter.panels);
+      resolvedBuiltin = {
+        ...builtinChapter,
+        panels: migratedPanels,
+      };
+    }
+
+    const customChapters = storedChapters
+      .filter((c) => c.id !== builtinChapter.id)
+      .map((c) => ({
+        ...c,
+        panels: Array.isArray(c.panels) ? c.panels.map(normalizePanel) : [],
+      }))
+      .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+
+    return [resolvedBuiltin, ...customChapters];
+  } catch {
+    return [builtinChapter];
+  }
+}
+
+export async function saveStoredComicChapter(chapter: ComicChapter): Promise<void> {
+  try {
+    const db = await openDatabase();
+    const toStore: ComicChapter = {
+      ...chapter,
+      panels: chapter.panels.map(normalizePanel),
     };
     await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(COMIC_PANELS_STORE, 'readwrite');
-      tx.objectStore(COMIC_PANELS_STORE).put(toStore);
+      const tx = db.transaction(COMIC_CHAPTERS_STORE, 'readwrite');
+      tx.objectStore(COMIC_CHAPTERS_STORE).put(toStore);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
@@ -128,20 +179,12 @@ export async function saveStoredComicPanel(panel: ComicPanel): Promise<void> {
   }
 }
 
-export async function saveAllStoredComicPanels(panels: ComicPanel[]): Promise<void> {
-  if (panels.length === 0) return;
+export async function deleteStoredComicChapter(chapterId: string): Promise<void> {
   try {
     const db = await openDatabase();
     await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(COMIC_PANELS_STORE, 'readwrite');
-      const store = tx.objectStore(COMIC_PANELS_STORE);
-      for (const panel of panels) {
-        store.put({
-          ...panel,
-          status: panel.imageSrc ? 'done' : 'idle',
-          errorMessage: undefined,
-        });
-      }
+      const tx = db.transaction(COMIC_CHAPTERS_STORE, 'readwrite');
+      tx.objectStore(COMIC_CHAPTERS_STORE).delete(chapterId);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });

@@ -3,7 +3,9 @@ import {
   ArrowRight,
   Check,
   Download,
+  ImagePlus,
   Loader2,
+  Trash2,
   Upload,
   Wand2,
   X,
@@ -27,6 +29,12 @@ interface ImageEditModalProps {
   onApiNotConfigured: (message: string | null) => void;
 }
 
+interface ReferenceImageItem {
+  id: string;
+  src: string;
+  name: string;
+}
+
 const QUICK_EDIT_PRESETS = [
   '增强电影级冷色调悬疑光影与阴影层次',
   '保持构图不变，让人物神情更冷静克制',
@@ -34,7 +42,14 @@ const QUICK_EDIT_PRESETS = [
   '将背景环境调暗并增加微弱街灯反光',
 ];
 
+const REFERENCE_EDIT_PRESETS = [
+  '将图1中的服饰替换为图2的服装款式与配色',
+  '把图2中的物品/配饰自然融合到图1对应位置',
+  '保持图1构图不变，参考图2的画风与光影色调重绘',
+];
+
 const MAX_FILE_BYTES = 10 * 1024 * 1024;
+const MAX_REFERENCE_IMAGES = 4;
 const ALLOWED_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 
 async function ensureDataUrl(src: string): Promise<string> {
@@ -53,6 +68,26 @@ async function ensureDataUrl(src: string): Promise<string> {
   });
 }
 
+function readImageFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    if (!ALLOWED_MIME_TYPES.has(file.type)) {
+      reject(new Error('仅支持 PNG、JPG 或 WebP 格式的图片文件。'));
+      return;
+    }
+    if (file.size > MAX_FILE_BYTES) {
+      reject(new Error('单张图片文件不能超过 10 MB。'));
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') resolve(reader.result);
+      else reject(new Error('读取本地图片失败，请重试。'));
+    };
+    reader.onerror = () => reject(new Error('读取本地图片失败，请重试。'));
+    reader.readAsDataURL(file);
+  });
+}
+
 export function ImageEditModal({
   target,
   defaultModel,
@@ -62,6 +97,7 @@ export function ImageEditModal({
   onApiNotConfigured,
 }: ImageEditModalProps) {
   const [sourceSrc, setSourceSrc] = useState<string>('');
+  const [referenceImages, setReferenceImages] = useState<ReferenceImageItem[]>([]);
   const [editPrompt, setEditPrompt] = useState<string>('');
   const [model, setModel] = useState<string>(defaultModel || 'gpt-image-2.6');
   const [count, setCount] = useState<number>(1);
@@ -70,13 +106,26 @@ export function ImageEditModal({
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [replacedNotice, setReplacedNotice] = useState<boolean>(false);
-  const [isDragging, setIsDragging] = useState<boolean>(false);
+  const [isDraggingMain, setIsDraggingMain] = useState<boolean>(false);
+  const [isDraggingRef, setIsDraggingRef] = useState<boolean>(false);
 
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const mainFileInputRef = useRef<HTMLInputElement | null>(null);
+  const refFileInputRef = useRef<HTMLInputElement | null>(null);
+  const sourceSrcRef = useRef<string>(sourceSrc);
+  const refImagesCountRef = useRef<number>(referenceImages.length);
+
+  useEffect(() => {
+    sourceSrcRef.current = sourceSrc;
+  }, [sourceSrc]);
+
+  useEffect(() => {
+    refImagesCountRef.current = referenceImages.length;
+  }, [referenceImages.length]);
 
   useEffect(() => {
     if (!target) return;
     setSourceSrc(target.imageSrc || '');
+    setReferenceImages([]);
     setEditPrompt('');
     setModel(defaultModel || 'gpt-image-2.6');
     setCount(1);
@@ -93,57 +142,162 @@ export function ImageEditModal({
         onClose();
       }
     };
+    const onPaste = (e: ClipboardEvent) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      const imageFiles: File[] = [];
+      for (const item of Array.from(items)) {
+        if (item.kind === 'file' && item.type.startsWith('image/')) {
+          const file = item.getAsFile();
+          if (file) imageFiles.push(file);
+        }
+      }
+      if (imageFiles.length === 0) return;
+      e.preventDefault();
+
+      void (async () => {
+        try {
+          setError(null);
+          if (!sourceSrcRef.current) {
+            const firstDataUrl = await readImageFileAsDataUrl(imageFiles[0]);
+            setSourceSrc(firstDataUrl);
+            setResults([]);
+            setReplacedNotice(false);
+            if (imageFiles.length > 1) {
+              const rest = imageFiles.slice(1, 1 + MAX_REFERENCE_IMAGES);
+              const urls = await Promise.all(rest.map((f) => readImageFileAsDataUrl(f)));
+              setReferenceImages((prev) =>
+                [
+                  ...prev,
+                  ...urls.map((src, idx) => ({
+                    id: `ref-${Date.now()}-${idx}`,
+                    src,
+                    name: rest[idx]?.name || `粘贴参考图 ${idx + 1}`,
+                  })),
+                ].slice(0, MAX_REFERENCE_IMAGES),
+              );
+            }
+          } else {
+            const remaining = MAX_REFERENCE_IMAGES - refImagesCountRef.current;
+            if (remaining <= 0) {
+              setError(`最多附加 ${MAX_REFERENCE_IMAGES} 张参考图片。`);
+              return;
+            }
+            const toAdd = imageFiles.slice(0, remaining);
+            const urls = await Promise.all(toAdd.map((f) => readImageFileAsDataUrl(f)));
+            setReferenceImages((prev) =>
+              [
+                ...prev,
+                ...urls.map((src, idx) => ({
+                  id: `ref-${Date.now()}-${idx}`,
+                  src,
+                  name: toAdd[idx]?.name || `粘贴参考图 ${prev.length + idx + 1}`,
+                })),
+              ].slice(0, MAX_REFERENCE_IMAGES),
+            );
+          }
+        } catch (err: unknown) {
+          setError(err instanceof Error ? err.message : '粘贴图片失败。');
+        }
+      })();
+    };
+
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('paste', onPaste);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('paste', onPaste);
+    };
   }, [isSubmitting, onClose, target]);
 
   if (!target) return null;
 
   const activeResult = results[selectedResultIdx] || null;
 
-  const loadLocalFile = (file: File) => {
+  const handleLoadMainFile = async (file: File) => {
     setError(null);
-    if (!ALLOWED_MIME_TYPES.has(file.type)) {
-      setError('仅支持 PNG、JPG 或 WebP 格式的图片文件。');
-      return;
+    try {
+      const dataUrl = await readImageFileAsDataUrl(file);
+      setSourceSrc(dataUrl);
+      setResults([]);
+      setReplacedNotice(false);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : '读取本地图片失败，请重试。');
     }
-    if (file.size > MAX_FILE_BYTES) {
-      setError('图片文件不能超过 10 MB。');
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setSourceSrc(reader.result);
-        setResults([]);
-        setReplacedNotice(false);
-      }
-    };
-    reader.onerror = () => setError('读取本地图片失败，请重试。');
-    reader.readAsDataURL(file);
   };
 
-  const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
+  const handleLoadReferenceFiles = async (fileList: FileList | File[]) => {
+    setError(null);
+    const files = Array.from(fileList);
+    if (files.length === 0) return;
+
+    const remaining = MAX_REFERENCE_IMAGES - referenceImages.length;
+    if (remaining <= 0) {
+      setError(`最多附加 ${MAX_REFERENCE_IMAGES} 张参考图片，请先删除不需要的参考图。`);
+      return;
+    }
+
+    const selected = files.slice(0, remaining);
+    try {
+      const dataUrls = await Promise.all(selected.map((file) => readImageFileAsDataUrl(file)));
+      setReferenceImages((prev) =>
+        [
+          ...prev,
+          ...dataUrls.map((src, idx) => ({
+            id: `ref-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+            src,
+            name: selected[idx]?.name || `参考图 ${prev.length + idx + 1}`,
+          })),
+        ].slice(0, MAX_REFERENCE_IMAGES),
+      );
+      if (files.length > remaining) {
+        setError(`最多支持附加 ${MAX_REFERENCE_IMAGES} 张参考图，已自动添加前 ${remaining} 张。`);
+      }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : '读取参考图片失败，请重试。');
+    }
+  };
+
+  const handleMainFileChange = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (file) loadLocalFile(file);
+    if (file) void handleLoadMainFile(file);
     e.target.value = '';
   };
 
-  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+  const handleRefFileChange = (e: ChangeEvent<HTMLInputElement>) => {
+    if (e.target.files && e.target.files.length > 0) {
+      void handleLoadReferenceFiles(e.target.files);
+    }
+    e.target.value = '';
+  };
+
+  const handleMainDrop = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
-    setIsDragging(false);
+    setIsDraggingMain(false);
     const file = e.dataTransfer.files?.[0];
-    if (file) loadLocalFile(file);
+    if (file) void handleLoadMainFile(file);
+  };
+
+  const handleRefDrop = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsDraggingRef(false);
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      void handleLoadReferenceFiles(e.dataTransfer.files);
+    }
+  };
+
+  const handleRemoveReference = (id: string) => {
+    setReferenceImages((prev) => prev.filter((item) => item.id !== id));
   };
 
   const handleSubmitEdit = async () => {
     const trimmedPrompt = editPrompt.trim();
     if (!sourceSrc) {
-      setError('请先上传或选择一张需要修改的图片。');
+      setError('请先上传或选择一张需要修改的主图。');
       return;
     }
     if (!trimmedPrompt) {
-      setError('请输入修改指令，例如：把墨镜换成红色镜片。');
+      setError('请输入修改指令，例如：把墨镜换成红色镜片，或参考图2替换衣服。');
       return;
     }
 
@@ -153,11 +307,16 @@ export function ImageEditModal({
 
     try {
       const imageDataUrl = await ensureDataUrl(sourceSrc);
+      const referenceImageDataUrls = await Promise.all(
+        referenceImages.map((item) => ensureDataUrl(item.src)),
+      );
+
       const response = await fetch('/api/images/edit', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           imageDataUrl,
+          referenceImageDataUrls,
           prompt: trimmedPrompt,
           model: model.trim() || defaultModel || 'gpt-image-2.6',
           n: count,
@@ -169,7 +328,13 @@ export function ImageEditModal({
         code?: string;
         model?: string;
         createdAt?: number;
-        images?: Array<{ src: string; revisedPrompt?: string }>;
+        images?: Array<{
+          src: string;
+          revisedPrompt?: string;
+          r2Key?: string;
+          r2DateGroup?: string;
+          r2PublicUrl?: string;
+        }>;
       };
 
       if (!response.ok) {
@@ -201,6 +366,9 @@ export function ImageEditModal({
         size: 'auto',
         quality: 'auto',
         createdAt: createdAt + idx,
+        r2Key: img.r2Key,
+        r2DateGroup: img.r2DateGroup,
+        r2PublicUrl: img.r2PublicUrl,
       }));
       onSaveToGallery(artworksToSave);
     } catch (err: unknown) {
@@ -227,6 +395,8 @@ export function ImageEditModal({
     setReplacedNotice(true);
   };
 
+  const activePresets = referenceImages.length > 0 ? REFERENCE_EDIT_PRESETS : QUICK_EDIT_PRESETS;
+
   return (
     <div
       role="dialog"
@@ -248,7 +418,7 @@ export function ImageEditModal({
               图片局部修改 · {target.label}
             </h2>
             <p className="mt-0.5 text-xs text-[#66666D]">
-              基于 <span className="font-mono">/v1/images/edits</span> 接口，保留原图构图并按指令定向修改，修改结果自动保存至本地画廊
+              支持替换主图、上传多张参考图或直接 Ctrl+V 粘贴截图，结合修改指令定向重绘并自动保存至画廊
             </p>
           </div>
           <button
@@ -264,24 +434,43 @@ export function ImageEditModal({
 
         {/* Body */}
         <div className="grid flex-1 grid-cols-1 gap-6 overflow-y-auto p-6 lg:grid-cols-[1fr_1fr]">
-          {/* Left: Source Image + Edit Prompt Controls */}
+          {/* Left: Source Image + Additional Reference Images + Edit Prompt Controls */}
           <div className="space-y-5">
+            {/* Main Image (图1) */}
             <div className="space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-[#141416]">原始参考图</span>
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  className="inline-flex items-center gap-1.5 text-xs font-medium text-[#52525B] transition-colors hover:text-[#141416]"
-                >
-                  <Upload className="h-3.5 w-3.5" />
-                  {sourceSrc ? '更换本地图片' : '选择本地图片'}
-                </button>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[#141416]">
+                  图 1 · 待修改主图
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => mainFileInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[#DCDCD8] bg-[#FAFAF8] px-2.5 py-1 text-xs font-medium text-[#141416] transition-colors hover:border-[#141416] hover:bg-white"
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    {sourceSrc ? '重新上传主图' : '上传本地图片'}
+                  </button>
+                  {sourceSrc && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSourceSrc('');
+                        setResults([]);
+                        setReplacedNotice(false);
+                      }}
+                      title="清空主图"
+                      className="inline-flex items-center gap-1 text-xs text-[#77777F] transition-colors hover:text-[#C83E2B]"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
                 <input
-                  ref={fileInputRef}
+                  ref={mainFileInputRef}
                   type="file"
                   accept="image/png,image/jpeg,image/webp"
-                  onChange={handleFileChange}
+                  onChange={handleMainFileChange}
                   className="hidden"
                 />
               </div>
@@ -289,15 +478,15 @@ export function ImageEditModal({
               <div
                 onDragOver={(e) => {
                   e.preventDefault();
-                  setIsDragging(true);
+                  setIsDraggingMain(true);
                 }}
-                onDragLeave={() => setIsDragging(false)}
-                onDrop={handleDrop}
+                onDragLeave={() => setIsDraggingMain(false)}
+                onDrop={handleMainDrop}
                 onClick={() => {
-                  if (!sourceSrc) fileInputRef.current?.click();
+                  if (!sourceSrc) mainFileInputRef.current?.click();
                 }}
-                className={`flex min-h-[240px] items-center justify-center overflow-hidden rounded-xl border transition-colors ${
-                  isDragging
+                className={`relative flex min-h-[200px] items-center justify-center overflow-hidden rounded-xl border transition-colors ${
+                  isDraggingMain
                     ? 'border-[#C83E2B] bg-[#C83E2B]/5'
                     : sourceSrc
                       ? 'border-[#E5E5E1] bg-[#141416]'
@@ -305,17 +494,22 @@ export function ImageEditModal({
                 }`}
               >
                 {sourceSrc ? (
-                  <img
-                    src={sourceSrc}
-                    alt="待修改原图"
-                    referrerPolicy="no-referrer"
-                    className="max-h-[300px] max-w-full object-contain"
-                  />
+                  <>
+                    <img
+                      src={sourceSrc}
+                      alt="待修改主图"
+                      referrerPolicy="no-referrer"
+                      className="max-h-[240px] max-w-full object-contain"
+                    />
+                    <span className="absolute top-2.5 left-2.5 rounded bg-black/75 px-2 py-0.5 font-mono text-[11px] font-medium text-white">
+                      图 1
+                    </span>
+                  </>
                 ) : (
-                  <div className="px-6 py-10 text-center">
+                  <div className="px-6 py-8 text-center">
                     <Upload className="mx-auto h-6 w-6 text-[#82828A]" />
-                    <p className="mt-3 text-sm font-medium text-[#141416]">
-                      点击上传或拖拽本地图片到此处
+                    <p className="mt-2.5 text-sm font-medium text-[#141416]">
+                      点击上传、拖拽或粘贴（Ctrl+V）待修改图片
                     </p>
                     <p className="mt-1 text-xs text-[#77777F]">支持 PNG / JPG / WebP，最大 10 MB</p>
                   </div>
@@ -323,6 +517,114 @@ export function ImageEditModal({
               </div>
             </div>
 
+            {/* Additional Reference Images Upload (图2 ~ 图5) */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-baseline gap-2">
+                  <span className="text-xs font-semibold text-[#141416]">
+                    上传参考图片（可选）
+                  </span>
+                  <span className="font-mono text-[11px] tabular-nums text-[#77777F]">
+                    {referenceImages.length}/{MAX_REFERENCE_IMAGES}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {referenceImages.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setReferenceImages([])}
+                      className="text-xs text-[#77777F] transition-colors hover:text-[#C83E2B]"
+                    >
+                      清空参考图
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => refFileInputRef.current?.click()}
+                    disabled={referenceImages.length >= MAX_REFERENCE_IMAGES}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[#DCDCD8] bg-[#FAFAF8] px-2.5 py-1 text-xs font-medium text-[#141416] transition-colors hover:border-[#141416] hover:bg-white disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    <ImagePlus className="h-3.5 w-3.5" />
+                    添加参考图
+                  </button>
+                </div>
+                <input
+                  ref={refFileInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp"
+                  multiple
+                  onChange={handleRefFileChange}
+                  className="hidden"
+                />
+              </div>
+
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setIsDraggingRef(true);
+                }}
+                onDragLeave={() => setIsDraggingRef(false)}
+                onDrop={handleRefDrop}
+                className={`rounded-xl border p-3 transition-colors ${
+                  isDraggingRef
+                    ? 'border-[#C83E2B] bg-[#C83E2B]/5'
+                    : 'border-dashed border-[#D6D6D0] bg-[#FAFAF8]'
+                }`}
+              >
+                {referenceImages.length === 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => refFileInputRef.current?.click()}
+                    className="flex w-full items-center justify-center gap-2.5 py-3 text-left transition-colors hover:text-[#141416]"
+                  >
+                    <ImagePlus className="h-4 w-4 shrink-0 text-[#82828A]" />
+                    <span className="text-xs text-[#66666D]">
+                      上传衣服、配饰、角色外貌或画风参考图（支持多选、拖拽或直接 Ctrl+V 粘贴）
+                    </span>
+                  </button>
+                ) : (
+                  <div className="grid grid-cols-4 gap-2.5">
+                    {referenceImages.map((item, idx) => (
+                      <div
+                        key={item.id}
+                        className="group relative aspect-square overflow-hidden rounded-lg border border-[#DCDCD8] bg-[#141416]"
+                      >
+                        <img
+                          src={item.src}
+                          alt={item.name}
+                          className="h-full w-full object-cover"
+                        />
+                        <span className="absolute bottom-1 left-1 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[10px] font-medium text-white">
+                          图 {idx + 2}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveReference(item.id)}
+                          aria-label={`移除图 ${idx + 2}`}
+                          className="absolute top-1 right-1 flex h-5 w-5 items-center justify-center rounded-full bg-black/75 text-white transition-colors hover:bg-[#C83E2B]"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </div>
+                    ))}
+
+                    {referenceImages.length < MAX_REFERENCE_IMAGES && (
+                      <button
+                        type="button"
+                        onClick={() => refFileInputRef.current?.click()}
+                        className="flex aspect-square flex-col items-center justify-center gap-1 rounded-lg border border-dashed border-[#C8C8C2] bg-white text-[#66666D] transition-colors hover:border-[#141416] hover:text-[#141416]"
+                      >
+                        <ImagePlus className="h-4 w-4" />
+                        <span className="text-[11px]">继续添加</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Edit Prompt */}
             <div className="space-y-2">
               <label htmlFor="edit-prompt-input" className="block text-xs font-semibold text-[#141416]">
                 修改指令
@@ -332,13 +634,17 @@ export function ImageEditModal({
                 rows={3}
                 value={editPrompt}
                 onChange={(e) => setEditPrompt(e.target.value)}
-                placeholder="描述你希望改动的地方，例如：把墨镜换成红色镜片、将校服外套改成深灰色、增强雨夜反光…"
+                placeholder={
+                  referenceImages.length > 0
+                    ? '结合图片编号描述修改需求，例如：把图1人物的墨镜换成图2中的款式，保留背景不变…'
+                    : '描述你希望改动的地方，例如：把墨镜换成红色镜片、将校服外套改成深灰色、增强雨夜反光…'
+                }
                 className="w-full resize-none rounded-xl border border-[#DCDCD8] bg-[#FAFAF8] px-3.5 py-2.5 text-sm leading-relaxed text-[#141416] outline-none transition-colors focus:border-[#141416] focus:bg-white"
               />
 
               {/* Quick Edit Preset Buttons */}
               <div className="flex flex-wrap gap-1.5 pt-1">
-                {QUICK_EDIT_PRESETS.map((preset) => (
+                {activePresets.map((preset) => (
                   <button
                     key={preset}
                     type="button"
@@ -409,7 +715,11 @@ export function ImageEditModal({
               ) : (
                 <Wand2 className="h-4 w-4" />
               )}
-              {isSubmitting ? '正在修改图像…' : '开始修改图像'}
+              {isSubmitting
+                ? '正在修改图像…'
+                : referenceImages.length > 0
+                  ? `结合 ${referenceImages.length + 1} 张图开始修改`
+                  : '开始修改图像'}
             </button>
           </div>
 
@@ -426,7 +736,7 @@ export function ImageEditModal({
               {isSubmitting ? (
                 <div className="text-center text-[#E4E4E7]">
                   <Loader2 className="mx-auto h-7 w-7 animate-spin text-[#C83E2B]" />
-                  <p className="mt-3 text-sm font-medium">正在按指令重绘局部细节…</p>
+                  <p className="mt-3 text-sm font-medium">正在按指令与参考图重绘局部细节…</p>
                 </div>
               ) : activeResult ? (
                 <img
@@ -437,7 +747,7 @@ export function ImageEditModal({
                 />
               ) : (
                 <div className="px-6 text-center text-xs leading-relaxed text-[#9E9EA8]">
-                  输入修改指令并点击「开始修改图像」后，修改结果会显示在这里，方便与左侧原图直接对比。
+                  可上传参考图片（服装、道具、画风等）并输入修改指令，点击「开始修改图像」后结果将在此呈现。
                 </div>
               )}
             </div>
