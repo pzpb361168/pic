@@ -20,13 +20,17 @@ export function TopBar({
   isBusy,
 }: TopBarProps) {
   const ctaLabel =
-    activeTab === 'comic'
+    activeTab === 'draw'
       ? isBusy
-        ? '绘制漫画中…'
-        : '一键生成整章'
-      : isBusy
-        ? '生成中…'
-        : '立即生成';
+        ? '绘图中…'
+        : '开始画图'
+      : activeTab === 'comic'
+        ? isBusy
+          ? '绘制漫画中…'
+          : '一键生成整章'
+        : isBusy
+          ? '生成中…'
+          : '立即生成';
 
   return (
     <header className="sticky top-0 z-30 border-b border-[#E5E5E1] bg-[#F6F6F4]/95 backdrop-blur-sm">
@@ -34,14 +38,29 @@ export function TopBar({
         {/* Zone 1: Single-line Brand Wordmark */}
         <button
           type="button"
-          onClick={() => onTabChange('comic')}
+          onClick={() => onTabChange('draw')}
           className="font-display text-lg font-bold tracking-tight text-[#141416] whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#C83E2B]"
         >
           墨影绘室
         </button>
 
-        {/* Zone 2: 4 Clean Single-Line Navigation Links */}
-        <nav aria-label="主导航" className="flex items-center gap-5 sm:gap-8">
+        {/* Zone 2: 5 Clean Single-Line Navigation Links */}
+        <nav aria-label="主导航" className="flex items-center gap-5 sm:gap-7 overflow-x-auto">
+          <button
+            type="button"
+            onClick={() => onTabChange('draw')}
+            className={`relative py-1 text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
+              activeTab === 'draw'
+                ? 'text-[#141416]'
+                : 'text-[#66666D] hover:text-[#141416]'
+            }`}
+          >
+            提示词画图
+            {activeTab === 'draw' && (
+              <span className="absolute inset-x-0 -bottom-[21px] h-[2px] bg-[#141416]" />
+            )}
+          </button>
+
           <button
             type="button"
             onClick={() => onTabChange('comic')}
@@ -71,7 +90,7 @@ export function TopBar({
                 : 'text-[#66666D] hover:text-[#141416]'
             }`}
           >
-            单图创作
+            角色生图
             {activeTab === 'studio' && (
               <span className="absolute inset-x-0 -bottom-[21px] h-[2px] bg-[#141416]" />
             )}

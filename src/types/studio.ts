@@ -10,7 +10,7 @@ export type QualityValue = 'auto' | 'standard' | 'high';
 
 export type PromptLang = 'zh' | 'en';
 
-export type WorkspaceTab = 'comic' | 'studio' | 'characters' | 'gallery';
+export type WorkspaceTab = 'draw' | 'comic' | 'studio' | 'characters' | 'gallery';
 
 export type ComicViewMode = 'reader' | 'storyboard';
 

@@ -17,6 +17,7 @@ import { ArtworkLightbox } from './components/ArtworkLightbox';
 import { CharacterFormModal } from './components/CharacterFormModal';
 import { ComicStudio } from './components/ComicStudio';
 import { ImageEditModal, type ImageEditTarget } from './components/ImageEditModal';
+import { PROMPT_DRAW_CATEGORY_ID, PromptDrawStudio } from './components/PromptDrawStudio';
 import { TopBar } from './components/TopBar';
 import {
   CHAPTER_ONE_PANELS,
@@ -72,7 +73,7 @@ function loadStoredCustomCharacters(): CharacterProfile[] {
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>('comic');
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('draw');
   const [customCharacters, setCustomCharacters] = useState<CharacterProfile[]>(() =>
     loadStoredCustomCharacters(),
   );
@@ -80,6 +81,17 @@ export default function App() {
     () => [...INITIAL_CHARACTERS, ...customCharacters],
     [customCharacters],
   );
+
+  // Prompt Drawing Studio state
+  const [drawPrompt, setDrawPrompt] = useState<string>('');
+  const [drawSize, setDrawSize] = useState<CanvasSizeValue>('auto');
+  const [drawQuality, setDrawQuality] = useState<QualityValue>('auto');
+  const [drawCount, setDrawCount] = useState<number>(1);
+  const [drawModel, setDrawModel] = useState<string>('gpt-image-2.6');
+  const [drawActiveId, setDrawActiveId] = useState<string | null>(null);
+  const [isDrawing, setIsDrawing] = useState<boolean>(false);
+  const [drawError, setDrawError] = useState<string | null>(null);
+  const drawStyleSuffixRef = useRef<string>('');
 
   // Single-image Studio state
   const [selectedCharacterId, setSelectedCharacterId] = useState<string>(INITIAL_CHARACTERS[0].id);
@@ -150,6 +162,19 @@ export default function App() {
     return artworks.filter((item) => item.characterId === galleryFilter);
   }, [artworks, galleryFilter]);
 
+  const promptDrawHistory = useMemo(
+    () => artworks.filter((item) => item.characterId === PROMPT_DRAW_CATEGORY_ID),
+    [artworks],
+  );
+
+  const activeDrawArtwork = useMemo(() => {
+    if (drawActiveId) {
+      const found = promptDrawHistory.find((a) => a.id === drawActiveId);
+      if (found) return found;
+    }
+    return promptDrawHistory[0] || null;
+  }, [drawActiveId, promptDrawHistory]);
+
   const comicDoneCount = useMemo(
     () => comicPanels.filter((p) => p.status === 'done' && p.imageSrc).length,
     [comicPanels],
@@ -165,6 +190,7 @@ export default function App() {
         if (data.defaultModel) {
           setModelName((prev) => (prev === 'gpt-image-2.6' ? data.defaultModel : prev));
           setComicModel((prev) => (prev === 'gpt-image-2.6' ? data.defaultModel : prev));
+          setDrawModel((prev) => (prev === 'gpt-image-2.6' ? data.defaultModel : prev));
         }
       }
     } catch {
@@ -536,14 +562,94 @@ export default function App() {
     selectedCharacterId,
   ]);
 
+  const handlePromptDraw = useCallback(
+    async (styleSuffix: string) => {
+      const trimmed = drawPrompt.trim();
+      if (!trimmed) {
+        setDrawError('请先输入你想要绘制的画面提示词。');
+        return;
+      }
+
+      const finalPrompt = styleSuffix ? `${trimmed}，${styleSuffix}` : trimmed;
+      setIsDrawing(true);
+      setDrawError(null);
+
+      try {
+        const response = await fetch('/api/images/generate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            prompt: finalPrompt,
+            model: drawModel.trim() || apiConfig.defaultModel || 'gpt-image-2.6',
+            size: drawSize,
+            quality: drawQuality,
+            n: drawCount,
+          }),
+        });
+
+        const data = (await response.json()) as {
+          error?: string;
+          code?: string;
+          model?: string;
+          size?: CanvasSizeValue;
+          quality?: QualityValue;
+          createdAt?: number;
+          images?: Array<{ src: string; revisedPrompt?: string }>;
+        };
+
+        if (!response.ok) {
+          if (data.code === 'API_NOT_CONFIGURED') {
+            setApiConfig((prev) => ({ ...prev, configured: false, message: data.error || null }));
+          }
+          setDrawError(data.error || '图像生成失败，请稍后重试。');
+          return;
+        }
+
+        const returnedImages = Array.isArray(data.images) ? data.images : [];
+        if (returnedImages.length === 0) {
+          setDrawError('服务端未返回可用图像。');
+          return;
+        }
+
+        const createdBase = data.createdAt || Date.now();
+        const shortTitle = trimmed.length > 14 ? `${trimmed.slice(0, 14)}…` : trimmed;
+        const createdArtworks: GeneratedArtwork[] = returnedImages.map((img, idx) => ({
+          id: `draw-${createdBase}-${idx}`,
+          src: img.src,
+          prompt: finalPrompt,
+          revisedPrompt: img.revisedPrompt,
+          characterId: PROMPT_DRAW_CATEGORY_ID,
+          characterName: shortTitle,
+          model: data.model || drawModel,
+          size: data.size || drawSize,
+          quality: data.quality || drawQuality,
+          createdAt: createdBase + idx,
+        }));
+
+        setArtworks((prev) => [...createdArtworks, ...prev]);
+        void saveStoredArtworks(createdArtworks);
+        setDrawActiveId(createdArtworks[0].id);
+        setApiConfig((prev) => ({ ...prev, configured: true, message: null }));
+      } catch {
+        setDrawError('网络请求异常，请确认服务正在运行并稍后重试。');
+      } finally {
+        setIsDrawing(false);
+      }
+    },
+    [apiConfig.defaultModel, drawCount, drawModel, drawPrompt, drawQuality, drawSize],
+  );
+
   const handleTopBarPrimaryAction = () => {
+    if (activeTab === 'draw') {
+      void handlePromptDraw(drawStyleSuffixRef.current);
+      return;
+    }
     if (activeTab === 'comic') {
       void handleGenerateAllComicPanels();
       return;
     }
     if (activeTab !== 'studio') {
-      setActiveTab('studio');
-      window.setTimeout(() => promptTextareaRef.current?.focus(), 60);
+      setActiveTab('draw');
       return;
     }
     void handleGenerate();
@@ -560,7 +666,7 @@ export default function App() {
         artworkCount={artworks.length}
         comicDoneCount={comicDoneCount}
         comicTotalCount={comicPanels.length}
-        isBusy={isGenerating || isBatchRunning}
+        isBusy={isDrawing || isGenerating || isBatchRunning}
       />
 
       <main className="mx-auto max-w-[1440px] px-6 py-8 lg:px-10 lg:py-10">
@@ -601,6 +707,46 @@ export default function App() {
               {checkingConfig ? '检测中…' : '重新检测配置'}
             </button>
           </section>
+        )}
+
+        {/* TAB: PROMPT-TO-IMAGE DRAWING STUDIO */}
+        {activeTab === 'draw' && (
+          <PromptDrawStudio
+            prompt={drawPrompt}
+            onPromptChange={setDrawPrompt}
+            size={drawSize}
+            onSizeChange={setDrawSize}
+            quality={drawQuality}
+            onQualityChange={setDrawQuality}
+            count={drawCount}
+            onCountChange={setDrawCount}
+            model={drawModel}
+            onModelChange={setDrawModel}
+            isGenerating={isDrawing}
+            errorMessage={drawError}
+            history={promptDrawHistory}
+            activeArtwork={activeDrawArtwork}
+            onSelectArtwork={setDrawActiveId}
+            onGenerate={handlePromptDraw}
+            onOpenLightbox={setLightboxArtwork}
+            onDownload={handleDownloadArtwork}
+            onEditArtwork={(art) =>
+              setEditTarget({
+                imageSrc: art.src,
+                label: art.characterName,
+                characterId: PROMPT_DRAW_CATEGORY_ID,
+              })
+            }
+            onUploadToEdit={() =>
+              setEditTarget({
+                label: '本地图片修改',
+                characterId: PROMPT_DRAW_CATEGORY_ID,
+              })
+            }
+            onStyleSuffixChange={(suffix) => {
+              drawStyleSuffixRef.current = suffix;
+            }}
+          />
         )}
 
         {/* TAB 0: CHAPTER 1 COMIC STUDIO */}
@@ -1329,6 +1475,17 @@ export default function App() {
                   }`}
                 >
                   全部
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setGalleryFilter(PROMPT_DRAW_CATEGORY_ID)}
+                  className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                    galleryFilter === PROMPT_DRAW_CATEGORY_ID
+                      ? 'bg-white text-[#141416] shadow-xs'
+                      : 'text-[#66666D] hover:text-[#141416]'
+                  }`}
+                >
+                  提示词画图
                 </button>
                 <button
                   type="button"
