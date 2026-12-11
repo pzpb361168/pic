@@ -229,7 +229,7 @@ export function R2CloudGallery({
                       <button
                         type="button"
                         onClick={() => onOpenLightbox(toArtwork(item))}
-                        className="relative aspect-[3/4] w-full overflow-hidden bg-[#141416]"
+                        className="relative aspect-[3/4] w-full cursor-zoom-in overflow-hidden bg-[#141416]"
                       >
                         <img
                           src={item.src}

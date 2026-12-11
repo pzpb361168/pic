@@ -227,7 +227,7 @@ export function GalleryView({
               <button
                 type="button"
                 onClick={() => onOpenLightbox(art)}
-                className="relative aspect-[4/5] w-full overflow-hidden bg-[#141416]"
+                className="relative aspect-[4/5] w-full cursor-zoom-in overflow-hidden bg-[#141416]"
               >
                 <img
                   src={art.src}
