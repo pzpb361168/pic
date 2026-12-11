@@ -1,4 +1,4 @@
-import { AlertCircle, KeyRound, Loader2, ShieldCheck } from 'lucide-react';
+import { AlertCircle, Eye, EyeOff, KeyRound, Loader2, ShieldCheck } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
 import type { AuthUser } from '../types/studio';
 import { apiFetch, setMemorySessionToken } from '../utils/apiClient';
@@ -13,6 +13,7 @@ export function AuthGateScreen({ needsSetup, onAuthenticated }: AuthGateScreenPr
   const [displayName, setDisplayName] = useState(needsSetup ? '管理员' : '');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -148,15 +149,25 @@ export function AuthGateScreen({ needsSetup, onAuthenticated }: AuthGateScreenPr
             <label htmlFor="auth-password" className="block text-xs font-semibold text-[#141416]">
               密码
             </label>
-            <input
-              id="auth-password"
-              type="password"
-              autoComplete={needsSetup ? 'new-password' : 'current-password'}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder={needsSetup ? '至少 6 位字符' : '输入登录密码'}
-              className="w-full rounded-xl border border-[#DCDCD8] bg-[#FAFAF8] px-3.5 py-2.5 text-sm text-[#141416] outline-none transition-colors focus:border-[#141416] focus:bg-white"
-            />
+            <div className="relative">
+              <input
+                id="auth-password"
+                type={showPassword ? 'text' : 'password'}
+                autoComplete={needsSetup ? 'new-password' : 'current-password'}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder={needsSetup ? '至少 6 位字符' : '输入登录密码'}
+                className="w-full rounded-xl border border-[#DCDCD8] bg-[#FAFAF8] px-3.5 py-2.5 pr-10 text-sm text-[#141416] outline-none transition-colors focus:border-[#141416] focus:bg-white"
+              />
+              <button
+                type="button"
+                onClick={() => setShowPassword((prev) => !prev)}
+                aria-label={showPassword ? '隐藏密码' : '显示密码'}
+                className="absolute inset-y-0 right-2.5 flex items-center text-[#77777F] transition-colors hover:text-[#141416]"
+              >
+                {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+              </button>
+            </div>
           </div>
 
           {needsSetup && (

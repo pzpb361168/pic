@@ -30,14 +30,37 @@ const SESSION_COOKIE_NAME = 'inkframe_session';
 const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60; // 7 days
 const USERNAME_PATTERN = /^[a-z0-9][a-z0-9_-]{1,31}$/;
 
-const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32);
+let cachedFileSecret: Buffer | null = null;
 
 function getSessionSecret(): Buffer {
   const configured = (process.env.SESSION_SECRET || '').trim();
   if (configured.length >= 16) {
     return crypto.createHash('sha256').update(configured).digest();
   }
-  return EPHEMERAL_FALLBACK_SECRET;
+  if (cachedFileSecret) {
+    return cachedFileSecret;
+  }
+  try {
+    const dir = getDataDir();
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    }
+    const secretFile = path.join(dir, '.session_secret');
+    if (fs.existsSync(secretFile)) {
+      const existing = fs.readFileSync(secretFile, 'utf8').trim();
+      if (existing.length >= 32) {
+        cachedFileSecret = crypto.createHash('sha256').update(existing).digest();
+        return cachedFileSecret;
+      }
+    }
+    const generated = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(secretFile, generated, { encoding: 'utf8', mode: 0o600 });
+    cachedFileSecret = crypto.createHash('sha256').update(generated).digest();
+    return cachedFileSecret;
+  } catch {
+    cachedFileSecret = crypto.randomBytes(32);
+    return cachedFileSecret;
+  }
 }
 
 function getDataDir(): string {
@@ -294,11 +317,12 @@ export function authenticateCredentials(
   rawUsername: string,
   password: string,
 ): PublicUser | null {
-  const username = normalizeUsername(rawUsername);
+  const trimmedInput = rawUsername.trim();
+  const username = normalizeUsername(trimmedInput);
   if (!username || !password) return null;
 
   const envAdmin = getEnvAdminConfig();
-  if (envAdmin && envAdmin.username === username) {
+  if (envAdmin && (envAdmin.username === username || trimmedInput === '管理员')) {
     if (timingSafeStringEqual(password, envAdmin.password)) {
       return {
         id: envAdmin.username,
@@ -309,10 +333,19 @@ export function authenticateCredentials(
         isEnvManaged: true,
       };
     }
-    return null;
+    if (envAdmin.username === username) return null;
   }
 
-  const stored = readStoredUsers().find((u) => u.username === username);
+  const allStored = readStoredUsers();
+  let stored = allStored.find((u) => u.username === username);
+  if (!stored) {
+    const byDisplayName = allStored.filter(
+      (u) => u.displayName.trim().toLowerCase() === username,
+    );
+    if (byDisplayName.length === 1) {
+      stored = byDisplayName[0];
+    }
+  }
   if (!stored) return null;
   if (!verifyPasswordHash(password, stored.passwordSalt, stored.passwordHash)) {
     return null;

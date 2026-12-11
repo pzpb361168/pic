@@ -1,4 +1,13 @@
-import { AlertCircle, Cloud, Download, Folder, Loader2, RefreshCw, Wand2 } from 'lucide-react';
+import {
+  AlertCircle,
+  Cloud,
+  Download,
+  Folder,
+  ImagePlus,
+  Loader2,
+  RefreshCw,
+  Wand2,
+} from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { GeneratedArtwork, R2CloudImageItem } from '../types/studio';
 import { apiFetch } from '../utils/apiClient';
@@ -7,8 +16,10 @@ interface R2CloudGalleryProps {
   r2Configured: boolean;
   r2Bucket?: string | null;
   r2Prefix?: string;
+  userId?: string;
   onOpenLightbox: (artwork: GeneratedArtwork) => void;
   onEditCloudImage: (item: R2CloudImageItem) => void;
+  onUseAsReference?: (item: R2CloudImageItem) => void;
 }
 
 function formatDateHeading(dateGroup: string): string {
@@ -30,9 +41,15 @@ export function R2CloudGallery({
   r2Configured,
   r2Bucket,
   r2Prefix = 'images',
+  userId,
   onOpenLightbox,
   onEditCloudImage,
+  onUseAsReference,
 }: R2CloudGalleryProps) {
+  const scopedPrefix =
+    userId && !r2Prefix.endsWith(`/${userId}`) && r2Prefix !== userId
+      ? `${r2Prefix}/${userId}`
+      : r2Prefix;
   const [items, setItems] = useState<R2CloudImageItem[]>([]);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
@@ -141,7 +158,7 @@ export function R2CloudGallery({
           <span>
             分组规则：
             <code className="ml-1 rounded bg-[#F2F2EE] px-1.5 py-0.5 font-mono text-[11px] text-[#141416]">
-              {r2Prefix}/YYYY/MM/DD/
+              {scopedPrefix}/YYYY/MM/DD/
             </code>
           </span>
           <span aria-hidden="true">·</span>
@@ -178,8 +195,8 @@ export function R2CloudGallery({
         <div className="rounded-2xl border border-[#E5E5E1] bg-white px-6 py-20 text-center">
           <p className="font-display text-lg font-bold text-[#141416]">云端存储桶暂无图片</p>
           <p className="mt-2 text-xs text-[#66666D]">
-            接下来在任意功能中生成或修改图片，都会自动上传到{' '}
-            <span className="font-mono">{r2Prefix}/年/月/日/</span> 目录中。
+            接下来在「提示词画图」或「局部改图」中生成的图片，都会自动上传到{' '}
+            <span className="font-mono">{scopedPrefix}/年/月/日/</span> 目录中。
           </p>
         </div>
       ) : (
@@ -193,7 +210,7 @@ export function R2CloudGallery({
                     {formatDateHeading(dateGroup)}
                   </h2>
                   <span className="font-mono text-xs text-[#77777F]">
-                    ({r2Prefix}/{dateGroup}/)
+                    ({scopedPrefix}/{dateGroup}/)
                   </span>
                 </div>
                 <span className="font-mono text-xs tabular-nums text-[#77777F]">
@@ -232,6 +249,16 @@ export function R2CloudGallery({
                           </div>
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
+                          {onUseAsReference && (
+                            <button
+                              type="button"
+                              onClick={() => onUseAsReference(item)}
+                              title="设为参考图并去画图"
+                              className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#DCDCD8] text-[#3F3F46] transition-colors hover:border-[#141416] hover:text-[#141416]"
+                            >
+                              <ImagePlus className="h-3.5 w-3.5" />
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => onEditCloudImage(item)}

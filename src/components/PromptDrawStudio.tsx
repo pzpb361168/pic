@@ -136,6 +136,7 @@ interface PromptDrawStudioProps {
   onDownload: (artwork: GeneratedArtwork) => void;
   onEditArtwork: (artwork: GeneratedArtwork) => void;
   onUploadToEdit: () => void;
+  onOpenGallery?: () => void;
   onStyleSuffixChange?: (suffix: string) => void;
 }
 
@@ -162,6 +163,7 @@ export function PromptDrawStudio({
   onDownload,
   onEditArtwork,
   onUploadToEdit,
+  onOpenGallery,
   onStyleSuffixChange,
 }: PromptDrawStudioProps) {
   const [selectedStyleId, setSelectedStyleId] = useState<string>('none');
@@ -794,11 +796,21 @@ export function PromptDrawStudio({
           {/* Prompt Drawing History Filmstrip */}
           {history.length > 0 && (
             <div className="mt-6 border-t border-[#EEEEEA] pt-5">
-              <div className="mb-3 flex items-center justify-between">
+              <div className="mb-3 flex items-center justify-between gap-3">
                 <span className="text-xs font-semibold text-[#52525B]">
-                  提示词画图历史（{history.length}）
+                  近期创作记录（{history.length}）
                 </span>
-                <span className="text-xs text-[#82828A]">点击缩略图切换预览</span>
+                {onOpenGallery ? (
+                  <button
+                    type="button"
+                    onClick={onOpenGallery}
+                    className="text-xs font-medium text-[#141416] underline-offset-4 hover:underline"
+                  >
+                    前往作品画廊
+                  </button>
+                ) : (
+                  <span className="text-xs text-[#82828A]">点击缩略图切换预览</span>
+                )}
               </div>
               <div className="flex gap-3 overflow-x-auto pb-1">
                 {history.map((item) => {
