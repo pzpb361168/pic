@@ -6,10 +6,30 @@ import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  getImageFromR2,
+  authenticateCredentials,
+  checkLoginRateLimit,
+  clearLoginFailures,
+  clearSessionCookie,
+  createFriendUser,
+  createInitialAdmin,
+  createSessionToken,
+  deleteUserById,
+  getAuthenticatedUser,
+  listAllUsers,
+  needsInitialSetup,
+  recordLoginFailure,
+  requireAdmin,
+  requireAuth,
+  setSessionCookie,
+  updateUserPassword,
+  type AuthenticatedRequest,
+} from './server/auth.ts';
+import {
+  buildUserR2Prefix,
+  getImageFromR2ForUser,
   getR2Config,
-  listR2Images,
-  uploadImageToR2,
+  listR2ImagesForUser,
+  uploadImageToR2ForUser,
 } from './server/r2Storage.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -290,6 +310,7 @@ interface PersistedImageItem {
 async function persistImagesToR2IfConfigured(
   images: Array<{ src: string; revisedPrompt?: string }>,
   kind: 'gen' | 'edit',
+  userId: string,
 ): Promise<PersistedImageItem[]> {
   const r2Config = getR2Config();
   if (!r2Config.configured) {
@@ -326,7 +347,7 @@ async function persistImagesToR2IfConfigured(
         continue;
       }
 
-      const uploaded = await uploadImageToR2(buffer, mime, kind);
+      const uploaded = await uploadImageToR2ForUser(buffer, mime, kind, userId);
       results.push({
         src: uploaded.proxyUrl,
         revisedPrompt: item.revisedPrompt,
@@ -350,12 +371,14 @@ async function persistImagesToR2IfConfigured(
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
+  app.set('trust proxy', 1);
 
   // Higher JSON body limit strictly for image edit DataURL payloads (main + up to 4 reference images)
   app.post(
     '/api/images/edit',
+    requireAuth,
     express.json({ limit: '48mb' }),
-    async (req: Request, res: Response) => {
+    async (req: AuthenticatedRequest, res: Response) => {
       const config = getValidatedApiConfig();
       if (!config.editUrl || !config.key) {
         res.status(503).json({
@@ -511,7 +534,7 @@ async function startServer() {
           return;
         }
 
-        const images = await persistImagesToR2IfConfigured(extracted, uploadKind);
+        const images = await persistImagesToR2IfConfigured(extracted, uploadKind, req.user!.id);
 
         res.json({
           model: requestedModel,
@@ -534,9 +557,151 @@ async function startServer() {
 
   app.use(express.json({ limit: '1mb' }));
 
-  app.get('/api/config', (_req: Request, res: Response) => {
+  // ============================================
+  // Authentication & Multi-User Account Routes
+  // ============================================
+  app.get('/api/auth/me', (req: Request, res: Response) => {
+    const setupRequired = needsInitialSetup();
+    const user = setupRequired ? null : getAuthenticatedUser(req);
+    res.json({
+      needsSetup: setupRequired,
+      user,
+    });
+  });
+
+  app.post('/api/auth/setup', (req: Request, res: Response) => {
+    if (!needsInitialSetup()) {
+      res.status(403).json({ error: '管理员账号已完成初始化，请直接登录。' });
+      return;
+    }
+    const body = req.body as Record<string, unknown> | null;
+    const username = typeof body?.username === 'string' ? body.username : '';
+    const displayName = typeof body?.displayName === 'string' ? body.displayName : '';
+    const password = typeof body?.password === 'string' ? body.password : '';
+
+    const result = createInitialAdmin(username, displayName, password);
+    if (result.error || !result.user) {
+      res.status(400).json({ error: result.error || '初始化管理员失败。' });
+      return;
+    }
+
+    const token = createSessionToken(result.user);
+    setSessionCookie(req, res, token);
+    res.status(201).json({ user: result.user, token });
+  });
+
+  app.post('/api/auth/login', (req: Request, res: Response) => {
+    if (needsInitialSetup()) {
+      res.status(400).json({ error: '系统尚未初始化，请先创建管理员账号。' });
+      return;
+    }
+    const body = req.body as Record<string, unknown> | null;
+    const username = typeof body?.username === 'string' ? body.username : '';
+    const password = typeof body?.password === 'string' ? body.password : '';
+    const clientIp = req.ip || 'unknown';
+
+    const rate = checkLoginRateLimit(clientIp, username);
+    if (!rate.allowed) {
+      res.status(429).json({
+        error: `尝试次数过多，请 ${Math.ceil((rate.retrySec || 60) / 60)} 分钟后再试。`,
+      });
+      return;
+    }
+
+    const user = authenticateCredentials(username, password);
+    if (!user) {
+      recordLoginFailure(clientIp, username);
+      res.status(401).json({ error: '账号或密码不正确。' });
+      return;
+    }
+
+    clearLoginFailures(clientIp, username);
+    const token = createSessionToken(user);
+    setSessionCookie(req, res, token);
+    res.json({ user, token });
+  });
+
+  app.post('/api/auth/logout', (req: Request, res: Response) => {
+    clearSessionCookie(req, res);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/auth/password', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const body = req.body as Record<string, unknown> | null;
+    const currentPassword = typeof body?.currentPassword === 'string' ? body.currentPassword : '';
+    const newPassword = typeof body?.newPassword === 'string' ? body.newPassword : '';
+
+    const verified = authenticateCredentials(req.user!.username, currentPassword);
+    if (!verified) {
+      res.status(400).json({ error: '当前密码不正确。' });
+      return;
+    }
+
+    const updated = updateUserPassword(req.user!.id, newPassword);
+    if (!updated.ok) {
+      res.status(400).json({ error: updated.error || '密码修改失败。' });
+      return;
+    }
+
+    const refreshedToken = createSessionToken(req.user!);
+    setSessionCookie(req, res, refreshedToken);
+    res.json({ ok: true, token: refreshedToken });
+  });
+
+  // Admin-only Friend Account Management
+  app.get('/api/admin/users', requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
+    res.json({ users: listAllUsers() });
+  });
+
+  app.post('/api/admin/users', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const body = req.body as Record<string, unknown> | null;
+    const username = typeof body?.username === 'string' ? body.username : '';
+    const displayName = typeof body?.displayName === 'string' ? body.displayName : '';
+    const password = typeof body?.password === 'string' ? body.password : '';
+    const role = body?.role === 'admin' ? 'admin' : 'member';
+
+    const result = createFriendUser(username, displayName, password, role);
+    if (result.error || !result.user) {
+      res.status(400).json({ error: result.error || '创建账号失败。' });
+      return;
+    }
+    res.status(201).json({ user: result.user });
+  });
+
+  app.post(
+    '/api/admin/users/:userId/password',
+    requireAdmin,
+    (req: AuthenticatedRequest, res: Response) => {
+      const userId = String(req.params.userId || '').trim().toLowerCase();
+      const body = req.body as Record<string, unknown> | null;
+      const newPassword = typeof body?.newPassword === 'string' ? body.newPassword : '';
+
+      const result = updateUserPassword(userId, newPassword);
+      if (!result.ok) {
+        res.status(400).json({ error: result.error || '重置密码失败。' });
+        return;
+      }
+      res.json({ ok: true });
+    },
+  );
+
+  app.delete('/api/admin/users/:userId', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+    const userId = String(req.params.userId || '').trim().toLowerCase();
+    const result = deleteUserById(userId, req.user!.id);
+    if (!result.ok) {
+      res.status(400).json({ error: result.error || '删除账号失败。' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  // ============================================
+  // Protected Studio & User-Isolated R2 Routes
+  // ============================================
+  app.get('/api/config', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     const config = getValidatedApiConfig();
     const r2 = getR2Config();
+    const userR2Prefix = buildUserR2Prefix(r2.prefix, req.user!.id);
     res.json({
       configured: Boolean(config.url && config.key),
       editConfigured: Boolean(config.editUrl && config.key),
@@ -545,11 +710,11 @@ async function startServer() {
       message: config.error || null,
       r2Configured: r2.configured,
       r2Bucket: r2.bucket,
-      r2Prefix: r2.prefix,
+      r2Prefix: userR2Prefix,
     });
   });
 
-  app.get('/api/r2/image', async (req: Request, res: Response) => {
+  app.get('/api/r2/image', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const key = typeof req.query.key === 'string' ? req.query.key.trim() : '';
     if (!key) {
       res.status(400).json({ error: '缺少图片路径参数。' });
@@ -557,38 +722,39 @@ async function startServer() {
     }
 
     try {
-      const obj = await getImageFromR2(key);
+      const obj = await getImageFromR2ForUser(key, req.user!.id);
       if (!obj) {
-        res.status(404).json({ error: '未找到对应的云端图片或路径无效。' });
+        res.status(404).json({ error: '未找到对应的云端图片或无权访问该路径。' });
         return;
       }
       res.setHeader('Content-Type', obj.contentType);
       res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
       res.send(obj.buffer);
     } catch {
       res.status(404).json({ error: '读取 R2 图片失败。' });
     }
   });
 
-  app.get('/api/r2/list', async (_req: Request, res: Response) => {
+  app.get('/api/r2/list', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const r2 = getR2Config();
+    const userR2Prefix = buildUserR2Prefix(r2.prefix, req.user!.id);
     if (!r2.configured) {
       res.json({
         configured: false,
         bucket: null,
-        prefix: r2.prefix,
+        prefix: userR2Prefix,
         items: [],
       });
       return;
     }
 
     try {
-      const items = await listR2Images(180);
+      const items = await listR2ImagesForUser(req.user!.id, 180);
       res.json({
         configured: true,
         bucket: r2.bucket,
-        prefix: r2.prefix,
+        prefix: userR2Prefix,
         items,
       });
     } catch {
@@ -598,7 +764,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/chapters/storyboard', async (req: Request, res: Response) => {
+  app.post('/api/chapters/storyboard', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const body = req.body as Record<string, unknown> | null;
     if (!body || typeof body !== 'object') {
       res.status(400).json({ error: '请求体必须为 JSON 对象。' });
@@ -865,7 +1031,7 @@ ${rawContent}`;
     });
   });
 
-  app.post('/api/images/generate', async (req: Request, res: Response) => {
+  app.post('/api/images/generate', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const config = getValidatedApiConfig();
     if (!config.url || !config.key) {
       res.status(503).json({
@@ -958,7 +1124,7 @@ ${rawContent}`;
         return;
       }
 
-      const images = await persistImagesToR2IfConfigured(extracted, 'gen');
+      const images = await persistImagesToR2IfConfigured(extracted, 'gen', req.user!.id);
 
       res.json({
         model: requestedModel,

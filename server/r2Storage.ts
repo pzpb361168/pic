@@ -36,6 +36,7 @@ export interface R2ListedImage {
 }
 
 const SAFE_PREFIX_PATTERN = /^[a-zA-Z0-9/_-]{0,64}$/;
+const SAFE_USER_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{1,31}$/;
 const SAFE_KEY_PATTERN = /^[a-zA-Z0-9/_.-]{1,256}$/;
 const ALLOWED_IMAGE_EXT_PATTERN = /\.(png|jpe?g|webp)$/i;
 const DATE_GROUP_PATTERN = /(?:^|\/)(\d{4}\/\d{2}\/\d{2})\//;
@@ -83,6 +84,19 @@ function sanitizePrefix(raw: string): string {
     return 'images';
   }
   return trimmed;
+}
+
+function sanitizeUserScope(userId: string): string {
+  const normalized = userId.trim().toLowerCase();
+  if (!SAFE_USER_ID_PATTERN.test(normalized)) {
+    throw new Error('无效的用户目录标识');
+  }
+  return normalized;
+}
+
+export function buildUserR2Prefix(basePrefix: string, userId: string): string {
+  const safeUser = sanitizeUserScope(userId);
+  return basePrefix ? `${basePrefix}/${safeUser}` : safeUser;
 }
 
 export function getR2Config(): R2Config {
@@ -165,33 +179,41 @@ export function getBeijingDateGroup(now: Date = new Date()): string {
   }).formatToParts(now);
 
   const year = parts.find((p) => p.type === 'year')?.value ?? String(now.getUTCFullYear());
-  const month = parts.find((p) => p.type === 'month')?.value ?? String(now.getUTCMonth() + 1).padStart(2, '0');
-  const day = parts.find((p) => p.type === 'day')?.value ?? String(now.getUTCDate()).padStart(2, '0');
+  const month =
+    parts.find((p) => p.type === 'month')?.value ?? String(now.getUTCMonth() + 1).padStart(2, '0');
+  const day =
+    parts.find((p) => p.type === 'day')?.value ?? String(now.getUTCDate()).padStart(2, '0');
   return `${year}/${month}/${day}`;
 }
 
-export function isValidR2ImageKey(key: string, prefix: string): boolean {
+export function isValidR2ImageKeyForUser(key: string, basePrefix: string, userId: string): boolean {
   if (!key || key.includes('..') || key.startsWith('/')) return false;
   if (!SAFE_KEY_PATTERN.test(key)) return false;
   if (!ALLOWED_IMAGE_EXT_PATTERN.test(key)) return false;
-  if (prefix && !key.startsWith(`${prefix}/`)) return false;
-  return true;
+  try {
+    const userPrefix = buildUserR2Prefix(basePrefix, userId);
+    return key.startsWith(`${userPrefix}/`);
+  } catch {
+    return false;
+  }
 }
 
-export async function uploadImageToR2(
+export async function uploadImageToR2ForUser(
   buffer: Buffer,
   mime: 'image/png' | 'image/jpeg' | 'image/webp',
   kind: 'gen' | 'edit',
+  userId: string,
 ): Promise<R2UploadResult> {
   const config = getR2Config();
   if (!config.configured || !config.bucket) {
     throw new Error('R2 存储未配置');
   }
 
+  const userPrefix = buildUserR2Prefix(config.prefix, userId);
   const ext = mime === 'image/jpeg' ? 'jpg' : mime === 'image/webp' ? 'webp' : 'png';
   const dateGroup = getBeijingDateGroup();
   const fileName = `${kind}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.${ext}`;
-  const key = config.prefix ? `${config.prefix}/${dateGroup}/${fileName}` : `${dateGroup}/${fileName}`;
+  const key = `${userPrefix}/${dateGroup}/${fileName}`;
 
   const client = getS3Client(config);
   await client.send(
@@ -200,7 +222,7 @@ export async function uploadImageToR2(
       Key: key,
       Body: buffer,
       ContentType: mime,
-      CacheControl: 'public, max-age=31536000, immutable',
+      CacheControl: 'private, max-age=31536000, immutable',
     }),
   );
 
@@ -215,13 +237,16 @@ export async function uploadImageToR2(
   };
 }
 
-export async function getImageFromR2(key: string): Promise<{
+export async function getImageFromR2ForUser(
+  key: string,
+  userId: string,
+): Promise<{
   buffer: Buffer;
   contentType: string;
 } | null> {
   const config = getR2Config();
   if (!config.configured || !config.bucket) return null;
-  if (!isValidR2ImageKey(key, config.prefix)) return null;
+  if (!isValidR2ImageKeyForUser(key, config.prefix, userId)) return null;
 
   const client = getS3Client(config);
   const res = await client.send(
@@ -236,27 +261,28 @@ export async function getImageFromR2(key: string): Promise<{
   const buffer = Buffer.from(bytes);
 
   const lower = key.toLowerCase();
-  const fallbackMime = lower.endsWith('.jpg') || lower.endsWith('.jpeg')
-    ? 'image/jpeg'
-    : lower.endsWith('.webp')
-      ? 'image/webp'
-      : 'image/png';
+  const fallbackMime =
+    lower.endsWith('.jpg') || lower.endsWith('.jpeg')
+      ? 'image/jpeg'
+      : lower.endsWith('.webp')
+        ? 'image/webp'
+        : 'image/png';
   const contentType =
     res.ContentType && res.ContentType.startsWith('image/') ? res.ContentType : fallbackMime;
 
   return { buffer, contentType };
 }
 
-export async function listR2Images(maxKeys = 120): Promise<R2ListedImage[]> {
+export async function listR2ImagesForUser(userId: string, maxKeys = 180): Promise<R2ListedImage[]> {
   const config = getR2Config();
   if (!config.configured || !config.bucket) return [];
 
+  const userPrefix = buildUserR2Prefix(config.prefix, userId);
   const client = getS3Client(config);
-  const prefixWithSlash = config.prefix ? `${config.prefix}/` : '';
   const response = await client.send(
     new ListObjectsV2Command({
       Bucket: config.bucket,
-      Prefix: prefixWithSlash,
+      Prefix: `${userPrefix}/`,
       MaxKeys: Math.min(Math.max(maxKeys, 1), 300),
     }),
   );
@@ -266,7 +292,7 @@ export async function listR2Images(maxKeys = 120): Promise<R2ListedImage[]> {
 
   for (const obj of contents) {
     const key = obj.Key || '';
-    if (!isValidR2ImageKey(key, config.prefix)) continue;
+    if (!isValidR2ImageKeyForUser(key, config.prefix, userId)) continue;
     const match = DATE_GROUP_PATTERN.exec(key);
     const lastModified = obj.LastModified ? obj.LastModified.getTime() : Date.now();
     const dateGroup = match ? match[1] : getBeijingDateGroup(new Date(lastModified));

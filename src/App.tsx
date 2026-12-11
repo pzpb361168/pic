@@ -14,7 +14,9 @@ import {
   Wand2,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AccountModal } from './components/AccountModal';
 import { ArtworkLightbox } from './components/ArtworkLightbox';
+import { AuthGateScreen } from './components/AuthGateScreen';
 import { CharacterFormModal } from './components/CharacterFormModal';
 import { ComicStudio } from './components/ComicStudio';
 import { ImageEditModal, type ImageEditTarget } from './components/ImageEditModal';
@@ -41,6 +43,7 @@ import {
 } from './data/characters';
 import type {
   ApiConfigStatus,
+  AuthUser,
   CanvasSizeValue,
   CharacterProfile,
   ComicChapter,
@@ -51,6 +54,11 @@ import type {
   WorkspaceTab,
 } from './types/studio';
 import {
+  apiFetch,
+  setMemorySessionToken,
+  setUnauthorizedHandler,
+} from './utils/apiClient';
+import {
   deleteStoredArtwork,
   deleteStoredComicChapter,
   loadStoredArtworks,
@@ -59,11 +67,14 @@ import {
   saveStoredComicChapter,
 } from './utils/artworkStorage';
 
-const CUSTOM_CHARACTERS_STORAGE_KEY = 'inkframe_custom_characters_v1';
+function getCustomCharsStorageKey(userId: string): string {
+  const safe = userId.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+  return `inkframe_custom_characters_${safe}_v1`;
+}
 
-function loadStoredCustomCharacters(): CharacterProfile[] {
+function loadStoredCustomCharacters(userId: string): CharacterProfile[] {
   try {
-    const raw = window.localStorage.getItem(CUSTOM_CHARACTERS_STORAGE_KEY);
+    const raw = window.localStorage.getItem(getCustomCharsStorageKey(userId));
     if (!raw) return [];
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) return [];
@@ -82,7 +93,7 @@ function loadStoredCustomCharacters(): CharacterProfile[] {
 
 async function ensureImageDataUrl(src: string): Promise<string> {
   if (src.startsWith('data:image/')) return src;
-  const response = await fetch(src);
+  const response = src.startsWith('/api/') ? await apiFetch(src) : await fetch(src);
   if (!response.ok) throw new Error('无法读取参考图片数据，请重新上传。');
   const blob = await response.blob();
   return await new Promise<string>((resolve, reject) => {
@@ -97,10 +108,14 @@ async function ensureImageDataUrl(src: string): Promise<string> {
 }
 
 export default function App() {
+  const [authChecking, setAuthChecking] = useState<boolean>(true);
+  const [needsSetup, setNeedsSetup] = useState<boolean>(false);
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
+  const [isAccountModalOpen, setIsAccountModalOpen] = useState<boolean>(false);
+  const currentUserIdRef = useRef<string>('');
+
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('draw');
-  const [customCharacters, setCustomCharacters] = useState<CharacterProfile[]>(() =>
-    loadStoredCustomCharacters(),
-  );
+  const [customCharacters, setCustomCharacters] = useState<CharacterProfile[]>([]);
   const characters = useMemo(
     () => [...INITIAL_CHARACTERS, ...customCharacters],
     [customCharacters],
@@ -218,10 +233,60 @@ export default function App() {
     [activeChapter],
   );
 
+  const resetInMemoryUserState = useCallback(() => {
+    batchCancelRef.current = true;
+    setIsBatchRunning(false);
+    setActiveBatchPanelId(null);
+    setArtworks([]);
+    setActiveArtworkId(null);
+    setDrawActiveId(null);
+    setDrawReferenceImages([]);
+    setLightboxArtwork(null);
+    setEditTarget(null);
+    setIsAccountModalOpen(false);
+    setComicChapters([BUILTIN_CHAPTER_ONE]);
+    setActiveChapterId(BUILTIN_CHAPTER_ONE.id);
+    setCustomCharacters([]);
+  }, []);
+
+  useEffect(() => {
+    currentUserIdRef.current = currentUser?.id || '';
+  }, [currentUser]);
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setCurrentUser(null);
+      resetInMemoryUserState();
+    });
+    return () => setUnauthorizedHandler(null);
+  }, [resetInMemoryUserState]);
+
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        const res = await apiFetch('/api/auth/me');
+        if (res.ok && active) {
+          const data = (await res.json()) as { needsSetup?: boolean; user?: AuthUser | null };
+          setNeedsSetup(Boolean(data.needsSetup));
+          setCurrentUser(data.user || null);
+        }
+      } catch {
+        // Ignore initial network check error; user can retry on login screen
+      } finally {
+        if (active) setAuthChecking(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const fetchApiConfig = useCallback(async () => {
+    if (!currentUserIdRef.current) return;
     setCheckingConfig(true);
     try {
-      const response = await fetch('/api/config');
+      const response = await apiFetch('/api/config');
       if (response.ok) {
         const data = (await response.json()) as ApiConfigStatus;
         setApiConfig(data);
@@ -243,19 +308,24 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (!currentUser) return;
+    currentUserIdRef.current = currentUser.id;
     void fetchApiConfig();
-  }, [fetchApiConfig]);
 
-  useEffect(() => {
     let active = true;
+    setCustomCharacters(loadStoredCustomCharacters(currentUser.id));
+    setArtworks([]);
+    setActiveArtworkId(null);
+    setDrawActiveId(null);
+    setComicChapters([BUILTIN_CHAPTER_ONE]);
+    setActiveChapterId(BUILTIN_CHAPTER_ONE.id);
+
     void Promise.all([
-      loadStoredArtworks(),
-      loadStoredComicChapters(BUILTIN_CHAPTER_ONE),
+      loadStoredArtworks(currentUser.id),
+      loadStoredComicChapters(currentUser.id, BUILTIN_CHAPTER_ONE),
     ]).then(([storedArtworks, storedChapters]) => {
       if (!active) return;
-      if (storedArtworks.length > 0) {
-        setArtworks(storedArtworks);
-      }
+      setArtworks(storedArtworks);
       if (storedChapters.length > 0) {
         setComicChapters(storedChapters);
       }
@@ -263,15 +333,30 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [currentUser, fetchApiConfig]);
 
   useEffect(() => {
+    if (!currentUser) return;
     try {
-      window.localStorage.setItem(CUSTOM_CHARACTERS_STORAGE_KEY, JSON.stringify(customCharacters));
+      window.localStorage.setItem(
+        getCustomCharsStorageKey(currentUser.id),
+        JSON.stringify(customCharacters),
+      );
     } catch {
       // Ignore storage quota errors
     }
-  }, [customCharacters]);
+  }, [currentUser, customCharacters]);
+
+  const handleLogout = useCallback(async () => {
+    try {
+      await apiFetch('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // Proceed with local sign-out even on network error
+    }
+    setMemorySessionToken(null);
+    setCurrentUser(null);
+    resetInMemoryUserState();
+  }, [resetInMemoryUserState]);
 
   const selectCharacterPreset = useCallback(
     (characterId: string, targetLang: PromptLang = promptLang) => {
@@ -335,7 +420,9 @@ export default function App() {
 
   const handleDeleteArtwork = (id: string) => {
     setArtworks((prev) => prev.filter((item) => item.id !== id));
-    void deleteStoredArtwork(id);
+    if (currentUserIdRef.current) {
+      void deleteStoredArtwork(currentUserIdRef.current, id);
+    }
     if (activeArtworkId === id) {
       setActiveArtworkId(null);
     }
@@ -362,8 +449,8 @@ export default function App() {
         prev.map((chapter) => {
           if (chapter.id !== chapterId) return chapter;
           const updated = updater(chapter);
-          if (persist) {
-            void saveStoredComicChapter(updated);
+          if (persist && currentUserIdRef.current) {
+            void saveStoredComicChapter(currentUserIdRef.current, updated);
           }
           return updated;
         }),
@@ -374,7 +461,9 @@ export default function App() {
 
   const handleChapterCreated = useCallback((chapter: ComicChapter) => {
     setComicChapters((prev) => [...prev, chapter]);
-    void saveStoredComicChapter(chapter);
+    if (currentUserIdRef.current) {
+      void saveStoredComicChapter(currentUserIdRef.current, chapter);
+    }
     setActiveChapterId(chapter.id);
     setActiveTab('comic');
   }, []);
@@ -382,7 +471,9 @@ export default function App() {
   const handleDeleteChapter = useCallback((chapterId: string) => {
     if (chapterId === BUILTIN_CHAPTER_ONE.id) return;
     setComicChapters((prev) => prev.filter((c) => c.id !== chapterId));
-    void deleteStoredComicChapter(chapterId);
+    if (currentUserIdRef.current) {
+      void deleteStoredComicChapter(currentUserIdRef.current, chapterId);
+    }
     setActiveChapterId((prev) => (prev === chapterId ? BUILTIN_CHAPTER_ONE.id : prev));
   }, []);
 
@@ -395,7 +486,9 @@ export default function App() {
             ...chapter,
             panels: chapter.panels.map((p) => (p.id === panelId ? updater(p) : p)),
           };
-          void saveStoredComicChapter(updatedChapter);
+          if (currentUserIdRef.current) {
+            void saveStoredComicChapter(currentUserIdRef.current, updatedChapter);
+          }
           return updatedChapter;
         }),
       );
@@ -484,7 +577,7 @@ export default function App() {
       );
 
       try {
-        const response = await fetch('/api/images/generate', {
+        const response = await apiFetch('/api/images/generate', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -582,7 +675,9 @@ export default function App() {
           r2PublicUrl: firstImg.r2PublicUrl,
         };
         setArtworks((prev) => [newArtwork, ...prev]);
-        void saveStoredArtworks([newArtwork]);
+        if (currentUserIdRef.current) {
+          void saveStoredArtworks(currentUserIdRef.current, [newArtwork]);
+        }
         setApiConfig((prev) => ({ ...prev, configured: true, message: null }));
         return 'ok';
       } catch {
@@ -653,7 +748,7 @@ export default function App() {
     setErrorMessage(null);
 
     try {
-      const response = await fetch('/api/images/generate', {
+      const response = await apiFetch('/api/images/generate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -714,7 +809,9 @@ export default function App() {
       }));
 
       setArtworks((prev) => [...createdArtworks, ...prev]);
-      void saveStoredArtworks(createdArtworks);
+      if (currentUserIdRef.current) {
+        void saveStoredArtworks(currentUserIdRef.current, createdArtworks);
+      }
       setActiveArtworkId(createdArtworks[0].id);
       setApiConfig((prev) => ({ ...prev, configured: true, message: null }));
     } catch {
@@ -756,7 +853,7 @@ export default function App() {
           const refDataUrls = await Promise.all(
             drawReferenceImages.map((item) => ensureImageDataUrl(item.src)),
           );
-          response = await fetch('/api/images/edit', {
+          response = await apiFetch('/api/images/edit', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -771,7 +868,7 @@ export default function App() {
             }),
           });
         } else {
-          response = await fetch('/api/images/generate', {
+          response = await apiFetch('/api/images/generate', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -833,7 +930,9 @@ export default function App() {
         }));
 
         setArtworks((prev) => [...createdArtworks, ...prev]);
-        void saveStoredArtworks(createdArtworks);
+        if (currentUserIdRef.current) {
+          void saveStoredArtworks(currentUserIdRef.current, createdArtworks);
+        }
         setDrawActiveId(createdArtworks[0].id);
         setApiConfig((prev) => ({ ...prev, configured: true, message: null }));
       } catch (err: unknown) {
@@ -875,12 +974,35 @@ export default function App() {
 
   const nextCustomIndex = String(characters.length + 1).padStart(2, '0');
 
+  if (authChecking) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#F6F6F4] text-[#66666D]">
+        <Loader2 className="mr-2 h-5 w-5 animate-spin text-[#C83E2B]" />
+        <span className="text-sm">正在验证登录状态…</span>
+      </div>
+    );
+  }
+
+  if (!currentUser) {
+    return (
+      <AuthGateScreen
+        needsSetup={needsSetup}
+        onAuthenticated={(user) => {
+          setNeedsSetup(false);
+          setCurrentUser(user);
+        }}
+      />
+    );
+  }
+
   return (
     <div className="min-h-screen bg-[#F6F6F4] text-[#141416]">
       <TopBar
         activeTab={activeTab}
         onTabChange={setActiveTab}
         onPrimaryAction={handleTopBarPrimaryAction}
+        currentUser={currentUser}
+        onOpenAccount={() => setIsAccountModalOpen(true)}
         artworkCount={artworks.length}
         comicDoneCount={comicDoneCount}
         comicTotalCount={activeChapter.panels.length}
@@ -1916,7 +2038,9 @@ export default function App() {
         onClose={() => setEditTarget(null)}
         onSaveToGallery={(newArtworks) => {
           setArtworks((prev) => [...newArtworks, ...prev]);
-          void saveStoredArtworks(newArtworks);
+          if (currentUserIdRef.current) {
+            void saveStoredArtworks(currentUserIdRef.current, newArtworks);
+          }
           if (newArtworks[0]) {
             setActiveArtworkId(newArtworks[0].id);
           }
@@ -1947,6 +2071,14 @@ export default function App() {
         characters={characters}
         onClose={() => setIsUploadChapterOpen(false)}
         onChapterCreated={handleChapterCreated}
+      />
+
+      <AccountModal
+        open={isAccountModalOpen}
+        currentUser={currentUser}
+        r2Prefix={apiConfig.r2Prefix}
+        onClose={() => setIsAccountModalOpen(false)}
+        onLogout={handleLogout}
       />
     </div>
   );

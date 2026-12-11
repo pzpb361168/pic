@@ -2,6 +2,7 @@ import { AlertCircle, FileText, Loader2, Upload, X } from 'lucide-react';
 import { useEffect, useRef, useState, type ChangeEvent, type DragEvent, type FormEvent } from 'react';
 import { SIZE_OPTIONS } from '../data/characters';
 import type { CanvasSizeValue, CharacterProfile, ComicChapter, ComicPanel } from '../types/studio';
+import { apiFetch } from '../utils/apiClient';
 
 interface UploadChapterModalProps {
   open: boolean;
@@ -109,7 +110,7 @@ export function UploadChapterModal({
     setError(null);
 
     try {
-      const response = await fetch('/api/chapters/storyboard', {
+      const response = await apiFetch('/api/chapters/storyboard', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

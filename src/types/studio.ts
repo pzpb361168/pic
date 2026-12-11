@@ -14,6 +14,15 @@ export type WorkspaceTab = 'draw' | 'comic' | 'studio' | 'characters' | 'gallery
 
 export type ComicViewMode = 'reader' | 'storyboard';
 
+export interface AuthUser {
+  id: string;
+  username: string;
+  displayName: string;
+  role: 'admin' | 'member';
+  createdAt: number;
+  isEnvManaged?: boolean;
+}
+
 export interface CharacterProfile {
   id: string;
   index: string;

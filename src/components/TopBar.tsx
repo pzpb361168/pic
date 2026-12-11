@@ -1,9 +1,12 @@
-import type { WorkspaceTab } from '../types/studio';
+import { User } from 'lucide-react';
+import type { AuthUser, WorkspaceTab } from '../types/studio';
 
 interface TopBarProps {
   activeTab: WorkspaceTab;
   onTabChange: (tab: WorkspaceTab) => void;
   onPrimaryAction: () => void;
+  currentUser: AuthUser;
+  onOpenAccount: () => void;
   artworkCount: number;
   comicDoneCount: number;
   comicTotalCount: number;
@@ -14,6 +17,8 @@ export function TopBar({
   activeTab,
   onTabChange,
   onPrimaryAction,
+  currentUser,
+  onOpenAccount,
   artworkCount,
   comicDoneCount,
   comicTotalCount,
@@ -34,7 +39,7 @@ export function TopBar({
 
   return (
     <header className="sticky top-0 z-30 border-b border-[#E5E5E1] bg-[#F6F6F4]/95 backdrop-blur-sm">
-      <div className="mx-auto flex h-16 max-w-[1440px] items-center justify-between gap-8 px-6 lg:px-10">
+      <div className="mx-auto flex h-16 max-w-[1440px] items-center justify-between gap-6 px-6 lg:px-10">
         {/* Zone 1: Single-line Brand Wordmark */}
         <button
           type="button"
@@ -132,8 +137,18 @@ export function TopBar({
           </button>
         </nav>
 
-        {/* Zone 3: Single Primary Action */}
-        <div className="shrink-0">
+        {/* Zone 3: Account + Primary Action */}
+        <div className="flex items-center gap-3 shrink-0">
+          <button
+            type="button"
+            onClick={onOpenAccount}
+            title={currentUser.role === 'admin' ? '账号与朋友管理' : '我的账号'}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#DCDCD8] bg-white px-3 py-2 text-xs font-medium text-[#141416] transition-colors hover:bg-[#F0F0EC] whitespace-nowrap shrink-0"
+          >
+            <User className="h-3.5 w-3.5 text-[#52525B]" />
+            <span className="max-w-[88px] truncate">{currentUser.displayName}</span>
+          </button>
+
           <button
             type="button"
             onClick={onPrimaryAction}

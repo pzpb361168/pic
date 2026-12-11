@@ -1,6 +1,7 @@
 import { AlertCircle, Cloud, Download, Folder, Loader2, RefreshCw, Wand2 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { GeneratedArtwork, R2CloudImageItem } from '../types/studio';
+import { apiFetch } from '../utils/apiClient';
 
 interface R2CloudGalleryProps {
   r2Configured: boolean;
@@ -41,7 +42,7 @@ export function R2CloudGallery({
     setLoading(true);
     setError(null);
     try {
-      const response = await fetch('/api/r2/list');
+      const response = await apiFetch('/api/r2/list');
       const data = (await response.json()) as {
         configured?: boolean;
         items?: R2CloudImageItem[];

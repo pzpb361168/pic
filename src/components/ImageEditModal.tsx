@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useRef, useState, type ChangeEvent, type DragEvent } from 'react';
 import type { GeneratedArtwork } from '../types/studio';
+import { apiFetch } from '../utils/apiClient';
 
 export interface ImageEditTarget {
   imageSrc?: string;
@@ -54,7 +55,7 @@ const ALLOWED_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 
 async function ensureDataUrl(src: string): Promise<string> {
   if (src.startsWith('data:image/')) return src;
-  const response = await fetch(src);
+  const response = src.startsWith('/api/') ? await apiFetch(src) : await fetch(src);
   if (!response.ok) throw new Error('无法读取原始图片数据');
   const blob = await response.blob();
   return await new Promise<string>((resolve, reject) => {
@@ -311,7 +312,7 @@ export function ImageEditModal({
         referenceImages.map((item) => ensureDataUrl(item.src)),
       );
 
-      const response = await fetch('/api/images/edit', {
+      const response = await apiFetch('/api/images/edit', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
