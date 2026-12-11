@@ -1957,7 +1957,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => setLightboxArtwork(art)}
-                      className="relative aspect-[3/4] w-full overflow-hidden bg-[#141416]"
+                      className="relative aspect-[3/4] w-full cursor-zoom-in overflow-hidden bg-[#141416]"
                     >
                       <img
                         src={art.src}
