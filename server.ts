@@ -740,6 +740,7 @@ async function startServer() {
       return;
     }
 
+    const mode = body.mode === 'edit' ? 'edit' : 'generate';
     const styleLabel =
       typeof body.styleLabel === 'string' ? body.styleLabel.trim().slice(0, 40) : undefined;
     const styleSuffix =
@@ -755,6 +756,7 @@ async function startServer() {
     try {
       const result = await optimizeImagePrompt({
         prompt,
+        mode,
         styleLabel,
         styleSuffix,
         aspectRatio,

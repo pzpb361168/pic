@@ -2,9 +2,13 @@ import {
   AlertCircle,
   ArrowRight,
   Check,
+  Copy,
   Download,
+  Eraser,
   ImagePlus,
   Loader2,
+  RefreshCw,
+  RotateCcw,
   Trash2,
   Upload,
   Wand2,
@@ -34,6 +38,15 @@ interface ReferenceImageItem {
   id: string;
   src: string;
   name: string;
+}
+
+interface EditOptimizeDraft {
+  originalPrompt: string;
+  optimizedPrompt: string;
+  highlights: string[];
+  providerLabel: string;
+  model: string;
+  referenceCount: number;
 }
 
 const QUICK_EDIT_PRESETS = [
@@ -109,6 +122,11 @@ export function ImageEditModal({
   const [replacedNotice, setReplacedNotice] = useState<boolean>(false);
   const [isDraggingMain, setIsDraggingMain] = useState<boolean>(false);
   const [isDraggingRef, setIsDraggingRef] = useState<boolean>(false);
+  const [isOptimizing, setIsOptimizing] = useState<boolean>(false);
+  const [optimizeError, setOptimizeError] = useState<string | null>(null);
+  const [optimizeDraft, setOptimizeDraft] = useState<EditOptimizeDraft | null>(null);
+  const [lastOriginalPrompt, setLastOriginalPrompt] = useState<string | null>(null);
+  const [copiedDraft, setCopiedDraft] = useState<boolean>(false);
 
   const mainFileInputRef = useRef<HTMLInputElement | null>(null);
   const refFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -134,6 +152,11 @@ export function ImageEditModal({
     setSelectedResultIdx(0);
     setError(null);
     setReplacedNotice(false);
+    setIsOptimizing(false);
+    setOptimizeError(null);
+    setOptimizeDraft(null);
+    setLastOriginalPrompt(null);
+    setCopiedDraft(false);
   }, [defaultModel, target]);
 
   useEffect(() => {
@@ -289,6 +312,92 @@ export function ImageEditModal({
 
   const handleRemoveReference = (id: string) => {
     setReferenceImages((prev) => prev.filter((item) => item.id !== id));
+  };
+
+  const handleOptimizeEditPrompt = async (sourceOverride?: string) => {
+    const sourcePrompt = (sourceOverride ?? editPrompt).trim();
+    if (!sourcePrompt) {
+      setOptimizeError('请先输入想要修改的内容，再点击优化提示词。');
+      return;
+    }
+
+    setIsOptimizing(true);
+    setOptimizeError(null);
+    setCopiedDraft(false);
+
+    try {
+      const response = await apiFetch('/api/prompts/optimize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prompt: sourcePrompt,
+          mode: 'edit',
+          referenceCount: referenceImages.length,
+        }),
+      });
+
+      const data = (await response.json()) as {
+        error?: string;
+        optimizedPrompt?: string;
+        highlights?: string[];
+        providerLabel?: string;
+        model?: string;
+      };
+
+      if (!response.ok) {
+        setOptimizeError(data.error || '改图提示词优化失败，请稍后重试。');
+        return;
+      }
+
+      if (!data.optimizedPrompt || !data.optimizedPrompt.trim()) {
+        setOptimizeError('语言模型未返回有效的优化结果，请重试。');
+        return;
+      }
+
+      setOptimizeDraft({
+        originalPrompt: sourcePrompt,
+        optimizedPrompt: data.optimizedPrompt.trim(),
+        highlights: Array.isArray(data.highlights) ? data.highlights : [],
+        providerLabel: data.providerLabel || '语言模型',
+        model: data.model || '',
+        referenceCount: referenceImages.length,
+      });
+    } catch (err: unknown) {
+      setOptimizeError(
+        err instanceof Error ? err.message : '网络异常，无法连接提示词优化服务。',
+      );
+    } finally {
+      setIsOptimizing(false);
+    }
+  };
+
+  const handleApplyOptimizeDraft = () => {
+    if (!optimizeDraft) return;
+    const nextPrompt = optimizeDraft.optimizedPrompt.trim();
+    if (!nextPrompt) return;
+    setLastOriginalPrompt(optimizeDraft.originalPrompt);
+    setEditPrompt(nextPrompt);
+    setOptimizeDraft(null);
+    setOptimizeError(null);
+  };
+
+  const handleUndoOptimize = () => {
+    if (lastOriginalPrompt === null) return;
+    setEditPrompt(lastOriginalPrompt);
+    setLastOriginalPrompt(null);
+    setOptimizeDraft(null);
+    setOptimizeError(null);
+  };
+
+  const handleCopyDraft = async () => {
+    if (!optimizeDraft?.optimizedPrompt.trim()) return;
+    try {
+      await navigator.clipboard.writeText(optimizeDraft.optimizedPrompt.trim());
+      setCopiedDraft(true);
+      window.setTimeout(() => setCopiedDraft(false), 1800);
+    } catch {
+      setOptimizeError('复制失败，请手动选中预览框内容复制。');
+    }
   };
 
   const handleSubmitEdit = async () => {
@@ -627,14 +736,63 @@ export function ImageEditModal({
 
             {/* Edit Prompt */}
             <div className="space-y-2">
-              <label htmlFor="edit-prompt-input" className="block text-xs font-semibold text-[#141416]">
-                修改指令
-              </label>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label htmlFor="edit-prompt-input" className="block text-xs font-semibold text-[#141416]">
+                  修改指令
+                </label>
+                <div className="flex items-center gap-2">
+                  {lastOriginalPrompt !== null && (
+                    <button
+                      type="button"
+                      onClick={handleUndoOptimize}
+                      disabled={isOptimizing || isSubmitting}
+                      className="inline-flex items-center gap-1 text-xs text-[#66666D] transition-colors hover:text-[#141416] disabled:opacity-45 whitespace-nowrap"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      撤销优化
+                    </button>
+                  )}
+                  {editPrompt.trim() && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditPrompt('');
+                        setLastOriginalPrompt(null);
+                        setOptimizeDraft(null);
+                        setOptimizeError(null);
+                      }}
+                      disabled={isOptimizing || isSubmitting}
+                      className="inline-flex items-center gap-1 text-xs text-[#77777F] transition-colors hover:text-[#141416] disabled:opacity-45 whitespace-nowrap"
+                    >
+                      <Eraser className="h-3.5 w-3.5" />
+                      清空
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void handleOptimizeEditPrompt()}
+                    disabled={isOptimizing || isSubmitting || !editPrompt.trim()}
+                    title="调用语言大模型精准优化局部修改指令，强化原图一致性与光影融合"
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[#C83E2B]/35 bg-[#C83E2B]/5 px-2.5 py-1 text-xs font-medium text-[#B23524] transition-colors hover:border-[#C83E2B] hover:bg-[#C83E2B]/10 disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap"
+                  >
+                    {isOptimizing ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Wand2 className="h-3.5 w-3.5" />
+                    )}
+                    {isOptimizing ? '正在优化…' : '优化提示词'}
+                  </button>
+                </div>
+              </div>
+
               <textarea
                 id="edit-prompt-input"
                 rows={3}
                 value={editPrompt}
-                onChange={(e) => setEditPrompt(e.target.value)}
+                onChange={(e) => {
+                  setEditPrompt(e.target.value);
+                  if (optimizeError) setOptimizeError(null);
+                }}
                 placeholder={
                   referenceImages.length > 0
                     ? '结合图片编号描述修改需求，例如：把图1人物的墨镜换成图2中的款式，保留背景不变…'
@@ -642,6 +800,127 @@ export function ImageEditModal({
                 }
                 className="w-full resize-none rounded-xl border border-[#DCDCD8] bg-[#FAFAF8] px-3.5 py-2.5 text-sm leading-relaxed text-[#141416] outline-none transition-colors focus:border-[#141416] focus:bg-white"
               />
+
+              {optimizeError && (
+                <div
+                  role="alert"
+                  className="flex items-start justify-between gap-2 rounded-lg border border-[#C83E2B]/30 bg-[#C83E2B]/5 px-3 py-2 text-xs leading-relaxed text-[#A32E1E]"
+                >
+                  <div className="flex items-start gap-2">
+                    <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <span>{optimizeError}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setOptimizeError(null)}
+                    aria-label="关闭提示"
+                    className="shrink-0 text-[#A32E1E]/75 hover:text-[#A32E1E]"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              )}
+
+              {/* Inline AI Edit Prompt Optimization Preview & Compare Panel */}
+              {optimizeDraft && (
+                <div className="space-y-3 rounded-xl border border-[#DCDCD8] bg-[#FAFAF8] p-3.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-[#141416]">改图指令优化预览</div>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[11px] tabular-nums text-[#77777F]">
+                        <span>{optimizeDraft.providerLabel}</span>
+                        {optimizeDraft.model && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span>{optimizeDraft.model}</span>
+                          </>
+                        )}
+                        <span aria-hidden="true">·</span>
+                        <span className="font-sans">
+                          {optimizeDraft.referenceCount > 0
+                            ? `图1 + ${optimizeDraft.referenceCount} 张参考图`
+                            : '单图局部修改'}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span>{optimizeDraft.optimizedPrompt.trim().length} 字</span>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setOptimizeDraft(null)}
+                      aria-label="关闭优化预览"
+                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[#77777F] transition-colors hover:bg-[#EEEEEA] hover:text-[#141416]"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+
+                  <textarea
+                    rows={4}
+                    aria-label="优化后的改图指令预览"
+                    value={optimizeDraft.optimizedPrompt}
+                    onChange={(e) =>
+                      setOptimizeDraft((prev) =>
+                        prev ? { ...prev, optimizedPrompt: e.target.value } : null,
+                      )
+                    }
+                    className="w-full resize-y rounded-lg border border-[#E5E5E1] bg-white px-3 py-2 text-xs leading-relaxed text-[#141416] outline-none transition-colors focus:border-[#141416]"
+                  />
+
+                  {optimizeDraft.highlights.length > 0 && (
+                    <div className="space-y-1 text-xs leading-relaxed text-[#52525B]">
+                      {optimizeDraft.highlights.map((item, idx) => (
+                        <p key={`edit-opt-hl-${idx}`} className="flex items-start gap-1.5">
+                          <span className="font-mono text-[#82828A]" aria-hidden="true">
+                            ·
+                          </span>
+                          <span>{item}</span>
+                        </p>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#EAEAE6] pt-2.5">
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void handleOptimizeEditPrompt(optimizeDraft.originalPrompt)}
+                        disabled={isOptimizing}
+                        className="inline-flex items-center gap-1 rounded-md border border-[#DCDCD8] bg-white px-2.5 py-1.5 text-xs font-medium text-[#141416] transition-colors hover:bg-[#F3F3F0] disabled:opacity-50 whitespace-nowrap"
+                      >
+                        <RefreshCw className={`h-3 w-3 ${isOptimizing ? 'animate-spin' : ''}`} />
+                        重新优化
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyDraft()}
+                        className="inline-flex items-center gap-1 rounded-md border border-[#DCDCD8] bg-white px-2.5 py-1.5 text-xs font-medium text-[#141416] transition-colors hover:bg-[#F3F3F0] whitespace-nowrap"
+                      >
+                        {copiedDraft ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                        {copiedDraft ? '已复制' : '复制'}
+                      </button>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setOptimizeDraft(null)}
+                        className="rounded-md px-2.5 py-1.5 text-xs font-medium text-[#66666D] transition-colors hover:text-[#141416] whitespace-nowrap"
+                      >
+                        放弃
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleApplyOptimizeDraft}
+                        className="inline-flex items-center gap-1 rounded-md bg-[#141416] px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-[#27272A] whitespace-nowrap"
+                      >
+                        <Check className="h-3.5 w-3.5" />
+                        采用此指令
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
 
               {/* Quick Edit Preset Buttons */}
               <div className="flex flex-wrap gap-1.5 pt-1">
@@ -807,6 +1086,9 @@ export function ImageEditModal({
                       setEditPrompt('');
                       setResults([]);
                       setReplacedNotice(false);
+                      setOptimizeDraft(null);
+                      setOptimizeError(null);
+                      setLastOriginalPrompt(null);
                     }}
                     className="flex-1 rounded-lg border border-[#DCDCD8] bg-white px-3 py-2 text-xs font-medium text-[#141416] transition-colors hover:bg-[#F0F0EC] whitespace-nowrap"
                   >
