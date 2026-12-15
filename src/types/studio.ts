@@ -65,6 +65,9 @@ export interface ApiConfigStatus {
   r2Configured?: boolean;
   r2Bucket?: string | null;
   r2Prefix?: string;
+  optimizerConfigured?: boolean;
+  optimizerProvider?: 'openai' | 'gemini' | null;
+  optimizerModel?: string | null;
 }
 
 export interface R2CloudImageItem {
