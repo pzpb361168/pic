@@ -5,8 +5,10 @@ import {
   Download,
   Eraser,
   Expand,
+  GripVertical,
   ImagePlus,
   Loader2,
+  Plus,
   RefreshCw,
   RotateCcw,
   Upload,
@@ -51,11 +53,13 @@ export interface DrawReferenceImage {
   id: string;
   src: string;
   name: string;
+  r2Key?: string;
 }
 
 const MAX_REFERENCE_IMAGES = 4;
 const MAX_FILE_BYTES = 10 * 1024 * 1024;
 const ALLOWED_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+const INTERNAL_REF_DRAG_MIME = 'application/x-inkframe-draw-ref-index';
 
 function readImageFileAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -130,6 +134,9 @@ interface PromptDrawStudioProps {
   onPromptChange: (val: string) => void;
   referenceImages: DrawReferenceImage[];
   onReferenceImagesChange: (next: DrawReferenceImage[]) => void;
+  styleId?: string;
+  onStyleIdChange?: (val: string) => void;
+  sessionResetKey?: number;
   size: CanvasSizeValue;
   onSizeChange: (val: CanvasSizeValue) => void;
   quality: QualityValue;
@@ -144,6 +151,7 @@ interface PromptDrawStudioProps {
   activeArtwork: GeneratedArtwork | null;
   onSelectArtwork: (id: string) => void;
   onGenerate: (styleSuffix: string) => Promise<void>;
+  onNewSession?: () => void;
   onOpenLightbox: (artwork: GeneratedArtwork) => void;
   onDownload: (artwork: GeneratedArtwork) => void;
   onEditArtwork: (artwork: GeneratedArtwork) => void;
@@ -157,6 +165,9 @@ export function PromptDrawStudio({
   onPromptChange,
   referenceImages,
   onReferenceImagesChange,
+  styleId,
+  onStyleIdChange,
+  sessionResetKey = 0,
   size,
   onSizeChange,
   quality,
@@ -171,6 +182,7 @@ export function PromptDrawStudio({
   activeArtwork,
   onSelectArtwork,
   onGenerate,
+  onNewSession,
   onOpenLightbox,
   onDownload,
   onEditArtwork,
@@ -178,10 +190,18 @@ export function PromptDrawStudio({
   onOpenGallery,
   onStyleSuffixChange,
 }: PromptDrawStudioProps) {
-  const [selectedStyleId, setSelectedStyleId] = useState<string>('none');
+  const [internalStyleId, setInternalStyleId] = useState<string>('none');
+  const selectedStyleId = styleId ?? internalStyleId;
+  const setSelectedStyleId = (nextId: string) => {
+    if (onStyleIdChange) onStyleIdChange(nextId);
+    else setInternalStyleId(nextId);
+  };
+
   const [copiedPrompt, setCopiedPrompt] = useState<boolean>(false);
   const [refUploadError, setRefUploadError] = useState<string | null>(null);
   const [isDraggingRef, setIsDraggingRef] = useState<boolean>(false);
+  const [draggedRefIdx, setDraggedRefIdx] = useState<number | null>(null);
+  const [dragOverRefIdx, setDragOverRefIdx] = useState<number | null>(null);
   const [isOptimizing, setIsOptimizing] = useState<boolean>(false);
   const [optimizeError, setOptimizeError] = useState<string | null>(null);
   const [optimizeDraft, setOptimizeDraft] = useState<OptimizeDraft | null>(null);
@@ -195,6 +215,18 @@ export function PromptDrawStudio({
   useEffect(() => {
     referenceImagesRef.current = referenceImages;
   }, [referenceImages]);
+
+  useEffect(() => {
+    setOptimizeDraft(null);
+    setOptimizeError(null);
+    setLastOriginalPrompt(null);
+    setAppliedOptimizedStyleId(null);
+    setRefUploadError(null);
+    setDraggedRefIdx(null);
+    setDragOverRefIdx(null);
+    const matched = STYLE_PRESETS.find((s) => s.id === selectedStyleId) || STYLE_PRESETS[0];
+    onStyleSuffixChange?.(matched.suffix);
+  }, [sessionResetKey]);
 
   const selectedStyle =
     STYLE_PRESETS.find((s) => s.id === selectedStyleId) || STYLE_PRESETS[0];
@@ -257,9 +289,33 @@ export function PromptDrawStudio({
     e.target.value = '';
   };
 
+  const reorderReferenceImages = (fromIdx: number, toIdx: number) => {
+    if (
+      fromIdx === toIdx ||
+      fromIdx < 0 ||
+      toIdx < 0 ||
+      fromIdx >= referenceImages.length ||
+      toIdx >= referenceImages.length
+    ) {
+      return;
+    }
+    const next = [...referenceImages];
+    const [moved] = next.splice(fromIdx, 1);
+    next.splice(toIdx, 0, moved);
+    onReferenceImagesChange(next);
+  };
+
+  const isInternalRefDrag = (e: DragEvent): boolean =>
+    draggedRefIdx !== null || e.dataTransfer.types.includes(INTERNAL_REF_DRAG_MIME);
+
   const handleRefDrop = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setIsDraggingRef(false);
+    if (isInternalRefDrag(e)) {
+      setDraggedRefIdx(null);
+      setDragOverRefIdx(null);
+      return;
+    }
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
       void addReferenceFiles(e.dataTransfer.files);
     }
@@ -421,7 +477,7 @@ export function PromptDrawStudio({
     : null;
 
   return (
-    <div className="grid grid-cols-1 items-start gap-8 lg:grid-cols-[440px_1fr] xl:gap-12">
+    <div className="grid grid-cols-1 items-start gap-7 lg:grid-cols-[410px_1fr] xl:gap-9">
       {/* Left Column: Prompt Composer & Drawing Controls */}
       <section className="space-y-6 rounded-2xl border border-[#E5E5E1] bg-white p-6">
         <div className="flex items-baseline justify-between gap-3">
@@ -433,14 +489,28 @@ export function PromptDrawStudio({
               输入画面描述并可上传参考图，按 Ctrl / Cmd + Enter 快速出图
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onUploadToEdit}
-            className="inline-flex items-center gap-1 text-xs font-medium text-[#C83E2B] transition-colors hover:text-[#B23524] whitespace-nowrap shrink-0"
-          >
-            <Upload className="h-3.5 w-3.5" />
-            上传改图
-          </button>
+          <div className="flex items-center gap-3 shrink-0">
+            {onNewSession && (
+              <button
+                type="button"
+                onClick={onNewSession}
+                disabled={isGenerating}
+                title="保存当前进度并清空提示词与参考图，开始全新画图"
+                className="inline-flex items-center gap-1 text-xs font-medium text-[#52525B] transition-colors hover:text-[#141416] disabled:opacity-45 whitespace-nowrap"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                新画图
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onUploadToEdit}
+              className="inline-flex items-center gap-1 text-xs font-medium text-[#C83E2B] transition-colors hover:text-[#B23524] whitespace-nowrap"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              上传改图
+            </button>
+          </div>
         </div>
 
         {/* Prompt Input */}
@@ -660,7 +730,7 @@ export function PromptDrawStudio({
 
         <hr className="border-[#EEEEEA]" />
 
-        {/* Reference Images Upload (Optional, up to 4) */}
+        {/* Reference Images Upload (Optional, up to 4, drag-and-drop reorderable) */}
         <div className="space-y-2.5">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-baseline gap-2">
@@ -668,6 +738,9 @@ export function PromptDrawStudio({
               <span className="font-mono text-[11px] tabular-nums text-[#77777F]">
                 {referenceImages.length}/{MAX_REFERENCE_IMAGES}
               </span>
+              {referenceImages.length > 1 && (
+                <span className="text-[11px] text-[#82828A]">· 拖拽调序</span>
+              )}
             </div>
             <div className="flex items-center gap-2">
               {referenceImages.length > 0 && (
@@ -704,6 +777,7 @@ export function PromptDrawStudio({
 
           <div
             onDragOver={(e) => {
+              if (isInternalRefDrag(e)) return;
               e.preventDefault();
               setIsDraggingRef(true);
             }}
@@ -728,31 +802,82 @@ export function PromptDrawStudio({
               </button>
             ) : (
               <div className="grid grid-cols-4 gap-2">
-                {referenceImages.map((item, idx) => (
-                  <div
-                    key={item.id}
-                    className="relative aspect-square overflow-hidden rounded-lg border border-[#DCDCD8] bg-[#141416]"
-                  >
-                    <img
-                      src={item.src}
-                      alt={item.name}
-                      className="h-full w-full object-cover"
-                    />
-                    <span className="absolute bottom-1 left-1 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[10px] font-medium text-white">
-                      图 {idx + 1}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onReferenceImagesChange(referenceImages.filter((r) => r.id !== item.id))
-                      }
-                      aria-label={`移除图 ${idx + 1}`}
-                      className="absolute top-1 right-1 flex h-5 w-5 items-center justify-center rounded-full bg-black/75 text-white transition-colors hover:bg-[#C83E2B]"
+                {referenceImages.map((item, idx) => {
+                  const isBeingDragged = draggedRefIdx === idx;
+                  const isDropTarget =
+                    dragOverRefIdx === idx && draggedRefIdx !== null && draggedRefIdx !== idx;
+
+                  return (
+                    <div
+                      key={item.id}
+                      draggable
+                      onDragStart={(e) => {
+                        setDraggedRefIdx(idx);
+                        setDragOverRefIdx(idx);
+                        e.dataTransfer.effectAllowed = 'move';
+                        e.dataTransfer.setData(INTERNAL_REF_DRAG_MIME, String(idx));
+                      }}
+                      onDragOver={(e) => {
+                        if (!isInternalRefDrag(e)) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        e.dataTransfer.dropEffect = 'move';
+                        if (dragOverRefIdx !== idx) {
+                          setDragOverRefIdx(idx);
+                        }
+                      }}
+                      onDrop={(e) => {
+                        if (!isInternalRefDrag(e)) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        const fromRaw = e.dataTransfer.getData(INTERNAL_REF_DRAG_MIME);
+                        const fromIdx =
+                          draggedRefIdx !== null ? draggedRefIdx : Number.parseInt(fromRaw, 10);
+                        if (!Number.isNaN(fromIdx)) {
+                          reorderReferenceImages(fromIdx, idx);
+                        }
+                        setDraggedRefIdx(null);
+                        setDragOverRefIdx(null);
+                      }}
+                      onDragEnd={() => {
+                        setDraggedRefIdx(null);
+                        setDragOverRefIdx(null);
+                      }}
+                      title={`拖动可调整图 ${idx + 1} 的顺序`}
+                      className={`group relative aspect-square cursor-grab overflow-hidden rounded-lg border bg-[#141416] transition-all active:cursor-grabbing ${
+                        isBeingDragged
+                          ? 'scale-[0.96] border-[#141416] opacity-45'
+                          : isDropTarget
+                            ? 'border-[#C83E2B] ring-2 ring-[#C83E2B]/40'
+                            : 'border-[#DCDCD8] hover:border-[#82828A]'
+                      }`}
                     >
-                      <X className="h-3 w-3" />
-                    </button>
-                  </div>
-                ))}
+                      <img
+                        src={item.src}
+                        alt={item.name}
+                        draggable={false}
+                        referrerPolicy="no-referrer"
+                        className="h-full w-full select-none object-cover"
+                      />
+                      <span className="pointer-events-none absolute top-1 left-1 flex h-5 w-5 items-center justify-center rounded bg-black/60 text-white/90 opacity-0 transition-opacity group-hover:opacity-100">
+                        <GripVertical className="h-3 w-3" />
+                      </span>
+                      <span className="pointer-events-none absolute bottom-1 left-1 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums text-white">
+                        图 {idx + 1}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onReferenceImagesChange(referenceImages.filter((r) => r.id !== item.id))
+                        }
+                        aria-label={`移除图 ${idx + 1}`}
+                        className="absolute top-1 right-1 flex h-5 w-5 items-center justify-center rounded-full bg-black/75 text-white transition-colors hover:bg-[#C83E2B]"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
+                  );
+                })}
 
                 {referenceImages.length < MAX_REFERENCE_IMAGES && (
                   <button

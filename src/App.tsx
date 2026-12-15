@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AccountModal } from './components/AccountModal';
 import { ArtworkLightbox } from './components/ArtworkLightbox';
 import { AuthGateScreen } from './components/AuthGateScreen';
+import { DrawingSessionSidebar } from './components/DrawingSessionSidebar';
 import { GalleryView } from './components/GalleryView';
 import { ImageEditModal, type ImageEditTarget } from './components/ImageEditModal';
 import {
@@ -15,6 +16,8 @@ import type {
   ApiConfigStatus,
   AuthUser,
   CanvasSizeValue,
+  DrawingSessionDetail,
+  DrawingSessionSummary,
   GeneratedArtwork,
   QualityValue,
   WorkspaceTab,
@@ -48,6 +51,23 @@ async function ensureImageDataUrl(src: string): Promise<string> {
   });
 }
 
+function toSessionSummary(detail: DrawingSessionDetail): DrawingSessionSummary {
+  return {
+    id: detail.id,
+    title: detail.title,
+    styleId: detail.styleId,
+    size: detail.size,
+    quality: detail.quality,
+    model: detail.model,
+    generateCount: detail.generateCount,
+    coverSrc: detail.coverSrc,
+    referenceCount: detail.referenceImages.length,
+    outputCount: detail.outputCount,
+    createdAt: detail.createdAt,
+    updatedAt: detail.updatedAt,
+  };
+}
+
 export default function App() {
   const [authChecking, setAuthChecking] = useState<boolean>(true);
   const [needsSetup, setNeedsSetup] = useState<boolean>(false);
@@ -57,9 +77,22 @@ export default function App() {
 
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('draw');
 
+  // Drawing Session Sidebar & Persistence state
+  const [sessions, setSessions] = useState<DrawingSessionSummary[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [activeSessionOutputs, setActiveSessionOutputs] = useState<GeneratedArtwork[]>([]);
+  const [isLoadingSessions, setIsLoadingSessions] = useState<boolean>(false);
+  const [loadingSessionId, setLoadingSessionId] = useState<string | null>(null);
+  const [isSavingSession, setIsSavingSession] = useState<boolean>(false);
+  const [sessionSaveError, setSessionSaveError] = useState<string | null>(null);
+  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(false);
+  const [sessionResetKey, setSessionResetKey] = useState<number>(0);
+  const [draftVersion, setDraftVersion] = useState<number>(0);
+
   // Prompt Drawing Studio state
   const [drawPrompt, setDrawPrompt] = useState<string>('');
   const [drawReferenceImages, setDrawReferenceImages] = useState<DrawReferenceImage[]>([]);
+  const [drawStyleId, setDrawStyleId] = useState<string>('none');
   const [drawSize, setDrawSize] = useState<CanvasSizeValue>('auto');
   const [drawQuality, setDrawQuality] = useState<QualityValue>('auto');
   const [drawCount, setDrawCount] = useState<number>(1);
@@ -68,6 +101,44 @@ export default function App() {
   const [isDrawing, setIsDrawing] = useState<boolean>(false);
   const [drawError, setDrawError] = useState<string | null>(null);
   const drawStyleSuffixRef = useRef<string>('');
+
+  // Latest-state refs for safe async session auto-save & flushing
+  const activeSessionIdRef = useRef<string | null>(null);
+  const drawPromptRef = useRef<string>('');
+  const drawRefsRef = useRef<DrawReferenceImage[]>([]);
+  const drawStyleIdRef = useRef<string>('none');
+  const drawSizeRef = useRef<CanvasSizeValue>('auto');
+  const drawQualityRef = useRef<QualityValue>('auto');
+  const drawCountRef = useRef<number>(1);
+  const drawModelRef = useRef<string>('gpt-image-2.6');
+  const dirtySessionRef = useRef<boolean>(false);
+  const autoSaveTimerRef = useRef<number | null>(null);
+  const saveRequestSeqRef = useRef<number>(0);
+
+  useEffect(() => {
+    activeSessionIdRef.current = activeSessionId;
+  }, [activeSessionId]);
+  useEffect(() => {
+    drawPromptRef.current = drawPrompt;
+  }, [drawPrompt]);
+  useEffect(() => {
+    drawRefsRef.current = drawReferenceImages;
+  }, [drawReferenceImages]);
+  useEffect(() => {
+    drawStyleIdRef.current = drawStyleId;
+  }, [drawStyleId]);
+  useEffect(() => {
+    drawSizeRef.current = drawSize;
+  }, [drawSize]);
+  useEffect(() => {
+    drawQualityRef.current = drawQuality;
+  }, [drawQuality]);
+  useEffect(() => {
+    drawCountRef.current = drawCount;
+  }, [drawCount]);
+  useEffect(() => {
+    drawModelRef.current = drawModel;
+  }, [drawModel]);
 
   // Server config & artworks state
   const [apiConfig, setApiConfig] = useState<ApiConfigStatus>({
@@ -84,20 +155,244 @@ export default function App() {
 
   const activeDrawArtwork = useMemo(() => {
     if (drawActiveId) {
-      const found = artworks.find((a) => a.id === drawActiveId);
+      const found = activeSessionOutputs.find((a) => a.id === drawActiveId);
       if (found) return found;
     }
-    return artworks[0] || null;
-  }, [artworks, drawActiveId]);
+    return activeSessionOutputs[0] || null;
+  }, [activeSessionOutputs, drawActiveId]);
+
+  const markSessionDirty = useCallback(() => {
+    dirtySessionRef.current = true;
+    setDraftVersion((v) => v + 1);
+  }, []);
+
+  const handleUserPromptChange = useCallback(
+    (val: string) => {
+      setDrawPrompt(val);
+      markSessionDirty();
+    },
+    [markSessionDirty],
+  );
+
+  const handleUserReferenceImagesChange = useCallback(
+    (next: DrawReferenceImage[]) => {
+      setDrawReferenceImages(next);
+      markSessionDirty();
+    },
+    [markSessionDirty],
+  );
+
+  const handleUserStyleIdChange = useCallback(
+    (val: string) => {
+      setDrawStyleId(val);
+      markSessionDirty();
+    },
+    [markSessionDirty],
+  );
+
+  const handleUserSizeChange = useCallback(
+    (val: CanvasSizeValue) => {
+      setDrawSize(val);
+      markSessionDirty();
+    },
+    [markSessionDirty],
+  );
+
+  const handleUserQualityChange = useCallback(
+    (val: QualityValue) => {
+      setDrawQuality(val);
+      markSessionDirty();
+    },
+    [markSessionDirty],
+  );
+
+  const handleUserCountChange = useCallback(
+    (val: number) => {
+      setDrawCount(val);
+      markSessionDirty();
+    },
+    [markSessionDirty],
+  );
+
+  const handleUserModelChange = useCallback(
+    (val: string) => {
+      setDrawModel(val);
+      markSessionDirty();
+    },
+    [markSessionDirty],
+  );
+
+  const upsertSessionSummary = useCallback((summary: DrawingSessionSummary) => {
+    setSessions((prev) => {
+      const filtered = prev.filter((item) => item.id !== summary.id);
+      return [summary, ...filtered].sort((a, b) => b.updatedAt - a.updatedAt);
+    });
+  }, []);
+
+  const persistCurrentSession = useCallback(
+    async (options?: {
+      newOutputs?: GeneratedArtwork[];
+      force?: boolean;
+      overrideSessionId?: string | null;
+    }): Promise<DrawingSessionDetail | null> => {
+      if (!currentUserIdRef.current) return null;
+
+      if (autoSaveTimerRef.current !== null) {
+        window.clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+
+      const targetId =
+        options?.overrideSessionId !== undefined
+          ? options.overrideSessionId
+          : activeSessionIdRef.current;
+      const promptVal = drawPromptRef.current;
+      const refsVal = drawRefsRef.current;
+      const newOutputs = options?.newOutputs || [];
+
+      const hasContent =
+        Boolean(promptVal.trim()) || refsVal.length > 0 || newOutputs.length > 0 || Boolean(targetId);
+
+      if (!hasContent) {
+        dirtySessionRef.current = false;
+        return null;
+      }
+
+      if (!options?.force && newOutputs.length === 0 && !dirtySessionRef.current) {
+        return null;
+      }
+
+      const reqSeq = ++saveRequestSeqRef.current;
+      const snapshotRefIds = refsVal.map((r) => r.id).join(',');
+      dirtySessionRef.current = false;
+      setIsSavingSession(true);
+      setSessionSaveError(null);
+
+      try {
+        const endpoint = targetId
+          ? `/api/sessions/${encodeURIComponent(targetId)}`
+          : '/api/sessions';
+        const method = targetId ? 'PUT' : 'POST';
+
+        const response = await apiFetch(endpoint, {
+          method,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            id: targetId || undefined,
+            prompt: promptVal,
+            styleId: drawStyleIdRef.current,
+            size: drawSizeRef.current,
+            quality: drawQualityRef.current,
+            model: drawModelRef.current,
+            generateCount: drawCountRef.current,
+            referenceImages: refsVal,
+            newOutputs: newOutputs.length > 0 ? newOutputs : undefined,
+          }),
+        });
+
+        const data = (await response.json()) as {
+          session?: DrawingSessionDetail;
+          error?: string;
+        };
+
+        if (!response.ok || !data.session) {
+          dirtySessionRef.current = true;
+          setSessionSaveError(data.error || '保存会话失败，请稍后重试。');
+          return null;
+        }
+
+        const saved = data.session;
+        upsertSessionSummary(toSessionSummary(saved));
+
+        // Only update active workspace refs/id if this save still belongs to the active session
+        if (
+          reqSeq === saveRequestSeqRef.current &&
+          (activeSessionIdRef.current === null || activeSessionIdRef.current === saved.id)
+        ) {
+          if (activeSessionIdRef.current === null) {
+            activeSessionIdRef.current = saved.id;
+            setActiveSessionId(saved.id);
+          }
+
+          if (newOutputs.length > 0) {
+            setActiveSessionOutputs(saved.outputs);
+          }
+
+          // Replace local DataURLs with R2 proxy URLs returned by server without clobbering newer edits
+          const currentRefIds = drawRefsRef.current.map((r) => r.id).join(',');
+          if (currentRefIds === snapshotRefIds && saved.referenceImages.length > 0) {
+            const hasUrlUpgrade = saved.referenceImages.some(
+              (srvRef, idx) => drawRefsRef.current[idx]?.src !== srvRef.src,
+            );
+            if (hasUrlUpgrade) {
+              setDrawReferenceImages(saved.referenceImages);
+            }
+          }
+        }
+
+        return saved;
+      } catch {
+        dirtySessionRef.current = true;
+        setSessionSaveError('网络异常，会话进度暂未同步。');
+        return null;
+      } finally {
+        if (reqSeq === saveRequestSeqRef.current) {
+          setIsSavingSession(false);
+        }
+      }
+    },
+    [upsertSessionSummary],
+  );
+
+  // Debounced auto-save when user edits prompt, reference images (including drag reorder), or settings
+  useEffect(() => {
+    if (!currentUser || draftVersion === 0) return;
+    if (!dirtySessionRef.current) return;
+
+    const hasContent =
+      Boolean(drawPromptRef.current.trim()) ||
+      drawRefsRef.current.length > 0 ||
+      Boolean(activeSessionIdRef.current);
+    if (!hasContent) return;
+
+    if (autoSaveTimerRef.current !== null) {
+      window.clearTimeout(autoSaveTimerRef.current);
+    }
+
+    autoSaveTimerRef.current = window.setTimeout(() => {
+      autoSaveTimerRef.current = null;
+      void persistCurrentSession();
+    }, 900);
+
+    return () => {
+      if (autoSaveTimerRef.current !== null) {
+        window.clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+    };
+  }, [currentUser, draftVersion, persistCurrentSession]);
 
   const resetInMemoryUserState = useCallback(() => {
+    if (autoSaveTimerRef.current !== null) {
+      window.clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+    dirtySessionRef.current = false;
+    activeSessionIdRef.current = null;
+    setSessions([]);
+    setActiveSessionId(null);
+    setActiveSessionOutputs([]);
+    setSessionSaveError(null);
     setArtworks([]);
+    setDrawPrompt('');
+    setDrawStyleId('none');
     setDrawActiveId(null);
     setDrawReferenceImages([]);
     setDrawError(null);
     setLightboxArtwork(null);
     setEditTarget(null);
     setIsAccountModalOpen(false);
+    setSessionResetKey((k) => k + 1);
   }, []);
 
   useEffect(() => {
@@ -156,10 +451,27 @@ export default function App() {
     }
   }, []);
 
+  const fetchSessionsList = useCallback(async () => {
+    if (!currentUserIdRef.current) return;
+    setIsLoadingSessions(true);
+    try {
+      const res = await apiFetch('/api/sessions');
+      if (res.ok) {
+        const data = (await res.json()) as { sessions?: DrawingSessionSummary[] };
+        setSessions(Array.isArray(data.sessions) ? data.sessions : []);
+      }
+    } catch {
+      // Non-fatal: user can still draw and retry
+    } finally {
+      setIsLoadingSessions(false);
+    }
+  }, []);
+
   useEffect(() => {
     if (!currentUser) return;
     currentUserIdRef.current = currentUser.id;
     void fetchApiConfig();
+    void fetchSessionsList();
 
     let active = true;
     setArtworks([]);
@@ -173,7 +485,144 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [currentUser, fetchApiConfig]);
+  }, [currentUser, fetchApiConfig, fetchSessionsList]);
+
+  const handleNewSession = useCallback(() => {
+    if (isDrawing) return;
+
+    const shouldFlush =
+      dirtySessionRef.current &&
+      (Boolean(drawPromptRef.current.trim()) ||
+        drawRefsRef.current.length > 0 ||
+        Boolean(activeSessionIdRef.current));
+
+    if (shouldFlush) {
+      void persistCurrentSession({ force: true });
+    } else if (autoSaveTimerRef.current !== null) {
+      window.clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+
+    // Advance request sequence so an in-flight save from the previous session won't overwrite the fresh blank workspace
+    saveRequestSeqRef.current += 1;
+    dirtySessionRef.current = false;
+    activeSessionIdRef.current = null;
+    drawStyleSuffixRef.current = '';
+
+    setActiveSessionId(null);
+    setActiveSessionOutputs([]);
+    setDrawPrompt('');
+    setDrawReferenceImages([]);
+    setDrawStyleId('none');
+    setDrawActiveId(null);
+    setDrawError(null);
+    setSessionSaveError(null);
+    setSessionResetKey((k) => k + 1);
+  }, [isDrawing, persistCurrentSession]);
+
+  const handleSelectSession = useCallback(
+    async (sessionId: string) => {
+      if (isDrawing || sessionId === activeSessionIdRef.current) return;
+
+      if (
+        dirtySessionRef.current &&
+        (Boolean(drawPromptRef.current.trim()) ||
+          drawRefsRef.current.length > 0 ||
+          Boolean(activeSessionIdRef.current))
+      ) {
+        await persistCurrentSession({ force: true });
+      }
+
+      setLoadingSessionId(sessionId);
+      setSessionSaveError(null);
+
+      try {
+        const res = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}`);
+        const data = (await res.json()) as {
+          session?: DrawingSessionDetail;
+          error?: string;
+        };
+
+        if (!res.ok || !data.session) {
+          setSessionSaveError(data.error || '加载会话失败，请稍后重试。');
+          return;
+        }
+
+        const detail = data.session;
+        saveRequestSeqRef.current += 1;
+        dirtySessionRef.current = false;
+        activeSessionIdRef.current = detail.id;
+
+        setActiveSessionId(detail.id);
+        setDrawPrompt(detail.prompt || '');
+        setDrawReferenceImages(detail.referenceImages || []);
+        setDrawStyleId(detail.styleId || 'none');
+        setDrawSize(detail.size || 'auto');
+        setDrawQuality(detail.quality || 'auto');
+        setDrawCount(detail.generateCount || 1);
+        setDrawModel(detail.model || apiConfig.defaultModel || 'gpt-image-2.6');
+        setActiveSessionOutputs(detail.outputs || []);
+        setDrawActiveId(detail.outputs?.[0]?.id || null);
+        setDrawError(null);
+        setSessionResetKey((k) => k + 1);
+        upsertSessionSummary(toSessionSummary(detail));
+      } catch {
+        setSessionSaveError('网络异常，无法加载选中的会话。');
+      } finally {
+        setLoadingSessionId(null);
+      }
+    },
+    [apiConfig.defaultModel, isDrawing, persistCurrentSession, upsertSessionSummary],
+  );
+
+  const handleRenameSession = useCallback(
+    async (sessionId: string, newTitle: string) => {
+      setSessionSaveError(null);
+      const res = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: newTitle }),
+      });
+      const data = (await res.json()) as {
+        session?: DrawingSessionSummary;
+        error?: string;
+      };
+      if (!res.ok || !data.session) {
+        setSessionSaveError(data.error || '重命名会话失败。');
+        return;
+      }
+      upsertSessionSummary(data.session);
+    },
+    [upsertSessionSummary],
+  );
+
+  const handleDeleteSession = useCallback(async (sessionId: string) => {
+    setSessionSaveError(null);
+    const res = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+      method: 'DELETE',
+    });
+    if (!res.ok) {
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      setSessionSaveError(data.error || '删除会话失败。');
+      return;
+    }
+
+    setSessions((prev) => prev.filter((item) => item.id !== sessionId));
+    if (activeSessionIdRef.current === sessionId) {
+      saveRequestSeqRef.current += 1;
+      dirtySessionRef.current = false;
+      activeSessionIdRef.current = null;
+      drawStyleSuffixRef.current = '';
+      setActiveSessionId(null);
+      setActiveSessionOutputs([]);
+      setDrawPrompt('');
+      setDrawReferenceImages([]);
+      setDrawStyleId('none');
+      setDrawActiveId(null);
+      setDrawError(null);
+      setSessionResetKey((k) => k + 1);
+    }
+  }, []);
 
   const handleLogout = useCallback(async () => {
     try {
@@ -198,6 +647,28 @@ export default function App() {
 
   const handleDeleteArtwork = (id: string) => {
     setArtworks((prev) => prev.filter((item) => item.id !== id));
+    setActiveSessionOutputs((prev) => {
+      const next = prev.filter((item) => item.id !== id);
+      if (next.length !== prev.length && activeSessionIdRef.current) {
+        const sid = activeSessionIdRef.current;
+        void apiFetch(
+          `/api/sessions/${encodeURIComponent(sid)}/outputs/${encodeURIComponent(id)}`,
+          { method: 'DELETE' },
+        );
+        setSessions((list) =>
+          list.map((s) =>
+            s.id === sid
+              ? {
+                  ...s,
+                  outputCount: next.length,
+                  coverSrc: next[0]?.src || drawRefsRef.current[0]?.src || null,
+                }
+              : s,
+          ),
+        );
+      }
+      return next;
+    });
     if (currentUserIdRef.current) {
       void deleteStoredArtwork(currentUserIdRef.current, id);
     }
@@ -206,21 +677,25 @@ export default function App() {
     }
   };
 
-  const handleUseImageAsReferenceAndDraw = useCallback((src: string, name: string) => {
-    setDrawReferenceImages((prev) => {
-      const nextItem: DrawReferenceImage = {
-        id: `gallery-ref-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        src,
-        name,
-      };
-      if (prev.length >= MAX_DRAW_REFERENCES) {
-        return [...prev.slice(1), nextItem];
-      }
-      return [...prev, nextItem];
-    });
-    setActiveTab('draw');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-  }, []);
+  const handleUseImageAsReferenceAndDraw = useCallback(
+    (src: string, name: string) => {
+      setDrawReferenceImages((prev) => {
+        const nextItem: DrawReferenceImage = {
+          id: `gallery-ref-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          src,
+          name,
+        };
+        if (prev.length >= MAX_DRAW_REFERENCES) {
+          return [...prev.slice(1), nextItem];
+        }
+        return [...prev, nextItem];
+      });
+      markSessionDirty();
+      setActiveTab('draw');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    },
+    [markSessionDirty],
+  );
 
   const handlePromptDraw = useCallback(
     async (styleSuffix: string) => {
@@ -319,11 +794,15 @@ export default function App() {
         }));
 
         setArtworks((prev) => [...createdArtworks, ...prev]);
+        setActiveSessionOutputs((prev) => [...createdArtworks, ...prev]);
         if (currentUserIdRef.current) {
           void saveStoredArtworks(currentUserIdRef.current, createdArtworks);
         }
         setDrawActiveId(createdArtworks[0].id);
         setApiConfig((prev) => ({ ...prev, configured: true, message: null }));
+
+        // Persist session + newly generated artworks to PostgreSQL / server store
+        void persistCurrentSession({ newOutputs: createdArtworks, force: true });
       } catch (err: unknown) {
         setDrawError(
           err instanceof Error && err.message
@@ -342,6 +821,7 @@ export default function App() {
       drawQuality,
       drawReferenceImages,
       drawSize,
+      persistCurrentSession,
     ],
   );
 
@@ -386,7 +866,7 @@ export default function App() {
         isBusy={isDrawing}
       />
 
-      <main className="mx-auto max-w-[1440px] px-6 py-8 lg:px-10 lg:py-10">
+      <main className="mx-auto max-w-[1600px] px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
         {/* Secrets Configuration Notice (Only shown when server env vars are not yet configured) */}
         {!apiConfig.configured && (
           <section
@@ -426,47 +906,74 @@ export default function App() {
           </section>
         )}
 
-        {/* TAB 1: PROMPT-TO-IMAGE DRAWING STUDIO */}
+        {/* TAB 1: PROMPT-TO-IMAGE DRAWING STUDIO WITH COLLAPSIBLE SESSION SIDEBAR */}
         {activeTab === 'draw' && (
-          <PromptDrawStudio
-            prompt={drawPrompt}
-            onPromptChange={setDrawPrompt}
-            referenceImages={drawReferenceImages}
-            onReferenceImagesChange={setDrawReferenceImages}
-            size={drawSize}
-            onSizeChange={setDrawSize}
-            quality={drawQuality}
-            onQualityChange={setDrawQuality}
-            count={drawCount}
-            onCountChange={setDrawCount}
-            model={drawModel}
-            onModelChange={setDrawModel}
-            isGenerating={isDrawing}
-            errorMessage={drawError}
-            history={artworks}
-            activeArtwork={activeDrawArtwork}
-            onSelectArtwork={setDrawActiveId}
-            onGenerate={handlePromptDraw}
-            onOpenLightbox={setLightboxArtwork}
-            onDownload={handleDownloadArtwork}
-            onEditArtwork={(art) =>
-              setEditTarget({
-                imageSrc: art.src,
-                label: art.characterName,
-                characterId: PROMPT_DRAW_CATEGORY_ID,
-              })
-            }
-            onUploadToEdit={() =>
-              setEditTarget({
-                label: '本地图片修改',
-                characterId: PROMPT_DRAW_CATEGORY_ID,
-              })
-            }
-            onOpenGallery={() => setActiveTab('gallery')}
-            onStyleSuffixChange={(suffix) => {
-              drawStyleSuffixRef.current = suffix;
-            }}
-          />
+          <div
+            className={`grid grid-cols-1 gap-6 xl:items-start ${
+              isSidebarCollapsed ? 'xl:grid-cols-[56px_1fr]' : 'xl:grid-cols-[260px_1fr]'
+            }`}
+          >
+            <DrawingSessionSidebar
+              sessions={sessions}
+              activeSessionId={activeSessionId}
+              isLoadingList={isLoadingSessions}
+              loadingSessionId={loadingSessionId}
+              isSaving={isSavingSession}
+              saveError={sessionSaveError}
+              isCollapsed={isSidebarCollapsed}
+              onToggleCollapse={() => setIsSidebarCollapsed((prev) => !prev)}
+              onNewSession={handleNewSession}
+              onSelectSession={(sid) => void handleSelectSession(sid)}
+              onRenameSession={handleRenameSession}
+              onDeleteSession={handleDeleteSession}
+              onRetrySave={() => void persistCurrentSession({ force: true })}
+              disabled={isDrawing}
+            />
+
+            <PromptDrawStudio
+              prompt={drawPrompt}
+              onPromptChange={handleUserPromptChange}
+              referenceImages={drawReferenceImages}
+              onReferenceImagesChange={handleUserReferenceImagesChange}
+              styleId={drawStyleId}
+              onStyleIdChange={handleUserStyleIdChange}
+              sessionResetKey={sessionResetKey}
+              size={drawSize}
+              onSizeChange={handleUserSizeChange}
+              quality={drawQuality}
+              onQualityChange={handleUserQualityChange}
+              count={drawCount}
+              onCountChange={handleUserCountChange}
+              model={drawModel}
+              onModelChange={handleUserModelChange}
+              isGenerating={isDrawing}
+              errorMessage={drawError}
+              history={activeSessionOutputs}
+              activeArtwork={activeDrawArtwork}
+              onSelectArtwork={setDrawActiveId}
+              onGenerate={handlePromptDraw}
+              onNewSession={handleNewSession}
+              onOpenLightbox={setLightboxArtwork}
+              onDownload={handleDownloadArtwork}
+              onEditArtwork={(art) =>
+                setEditTarget({
+                  imageSrc: art.src,
+                  label: art.characterName,
+                  characterId: PROMPT_DRAW_CATEGORY_ID,
+                })
+              }
+              onUploadToEdit={() =>
+                setEditTarget({
+                  label: '本地图片修改',
+                  characterId: PROMPT_DRAW_CATEGORY_ID,
+                })
+              }
+              onOpenGallery={() => setActiveTab('gallery')}
+              onStyleSuffixChange={(suffix) => {
+                drawStyleSuffixRef.current = suffix;
+              }}
+            />
+          </div>
         )}
 
         {/* TAB 2: ARTWORK GALLERY */}
@@ -527,8 +1034,12 @@ export default function App() {
           if (currentUserIdRef.current) {
             void saveStoredArtworks(currentUserIdRef.current, newArtworks);
           }
-          if (newArtworks[0]) {
-            setDrawActiveId(newArtworks[0].id);
+          if (activeTab === 'draw') {
+            setActiveSessionOutputs((prev) => [...newArtworks, ...prev]);
+            if (newArtworks[0]) {
+              setDrawActiveId(newArtworks[0].id);
+            }
+            void persistCurrentSession({ newOutputs: newArtworks, force: true });
           }
         }}
         onApiNotConfigured={(msg) =>

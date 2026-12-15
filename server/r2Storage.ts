@@ -201,7 +201,7 @@ export function isValidR2ImageKeyForUser(key: string, basePrefix: string, userId
 export async function uploadImageToR2ForUser(
   buffer: Buffer,
   mime: 'image/png' | 'image/jpeg' | 'image/webp',
-  kind: 'gen' | 'edit',
+  kind: 'gen' | 'edit' | 'ref',
   userId: string,
 ): Promise<R2UploadResult> {
   const config = getR2Config();
@@ -213,7 +213,10 @@ export async function uploadImageToR2ForUser(
   const ext = mime === 'image/jpeg' ? 'jpg' : mime === 'image/webp' ? 'webp' : 'png';
   const dateGroup = getBeijingDateGroup();
   const fileName = `${kind}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.${ext}`;
-  const key = `${userPrefix}/${dateGroup}/${fileName}`;
+  const key =
+    kind === 'ref'
+      ? `${userPrefix}/_refs/${dateGroup}/${fileName}`
+      : `${userPrefix}/${dateGroup}/${fileName}`;
 
   const client = getS3Client(config);
   await client.send(
@@ -293,6 +296,7 @@ export async function listR2ImagesForUser(userId: string, maxKeys = 180): Promis
   for (const obj of contents) {
     const key = obj.Key || '';
     if (!isValidR2ImageKeyForUser(key, config.prefix, userId)) continue;
+    if (key.includes('/_refs/')) continue;
     const match = DATE_GROUP_PATTERN.exec(key);
     const lastModified = obj.LastModified ? obj.LastModified.getTime() : Date.now();
     const dateGroup = match ? match[1] : getBeijingDateGroup(new Date(lastModified));

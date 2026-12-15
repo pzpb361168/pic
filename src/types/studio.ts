@@ -121,3 +121,32 @@ export interface ComicChapter {
   isBuiltin?: boolean;
 }
 
+export interface DrawingSessionReference {
+  id: string;
+  name: string;
+  src: string;
+  r2Key?: string;
+}
+
+export interface DrawingSessionSummary {
+  id: string;
+  title: string;
+  styleId: string;
+  size: CanvasSizeValue;
+  quality: QualityValue;
+  model: string;
+  generateCount: number;
+  coverSrc: string | null;
+  referenceCount: number;
+  outputCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface DrawingSessionDetail extends DrawingSessionSummary {
+  prompt: string;
+  referenceImages: DrawingSessionReference[];
+  outputs: GeneratedArtwork[];
+}
+
+

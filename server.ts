@@ -36,6 +36,17 @@ import {
   optimizeImagePrompt,
   PromptOptimizerError,
 } from './server/promptOptimizer.ts';
+import {
+  deleteDrawingSession,
+  deleteDrawingSessionOutput,
+  getDrawingSessionDetail,
+  listDrawingSessions,
+  renameDrawingSession,
+  saveDrawingSession,
+  SessionStorageError,
+  type SessionOutputRecord,
+  type SessionReferenceRecord,
+} from './server/drawingSessions.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -373,6 +384,139 @@ async function persistImagesToR2IfConfigured(
   return results;
 }
 
+const SAFE_STYLE_ID_PATTERN = /^[a-z0-9_-]{1,32}$/;
+
+function isSafeStoredImageSrc(src: string): boolean {
+  if (!src) return false;
+  if (src.startsWith('/api/r2/image?key=')) return src.length <= 600;
+  if (DATA_URL_IMAGE_PATTERN.test(src)) return src.length <= 15 * 1024 * 1024;
+  return isSafeHttpUrl(src);
+}
+
+async function sanitizeAndPersistSessionReferences(
+  rawRefs: unknown,
+  userId: string,
+): Promise<SessionReferenceRecord[]> {
+  if (!Array.isArray(rawRefs)) return [];
+  const r2Configured = getR2Config().configured;
+  const results: SessionReferenceRecord[] = [];
+
+  for (let idx = 0; idx < Math.min(rawRefs.length, 4); idx += 1) {
+    const entry = rawRefs[idx];
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as Record<string, unknown>;
+    const rawSrc = typeof obj.src === 'string' ? obj.src.trim() : '';
+    if (!rawSrc) continue;
+
+    const id =
+      typeof obj.id === 'string' && obj.id.trim()
+        ? obj.id.trim().slice(0, 80)
+        : `ref-${Date.now()}-${idx}`;
+    const name =
+      typeof obj.name === 'string' && obj.name.trim()
+        ? obj.name.trim().slice(0, 120)
+        : `参考图 ${idx + 1}`;
+    const existingR2Key =
+      typeof obj.r2Key === 'string' && obj.r2Key.trim() ? obj.r2Key.trim().slice(0, 256) : undefined;
+
+    if (rawSrc.startsWith('/api/r2/image?key=') && rawSrc.length <= 600) {
+      results.push({ id, name, src: rawSrc, r2Key: existingR2Key });
+      continue;
+    }
+
+    const dataMatch = DATA_URL_IMAGE_PATTERN.exec(rawSrc);
+    if (dataMatch) {
+      const cleanB64 = dataMatch[2].replace(/\s+/g, '');
+      const buffer = Buffer.from(cleanB64, 'base64');
+      if (buffer.length === 0 || buffer.length > MAX_UPLOAD_IMAGE_BYTES) continue;
+      const mime = detectImageMagicMime(buffer);
+      if (!mime) continue;
+
+      if (r2Configured) {
+        try {
+          const uploaded = await uploadImageToR2ForUser(buffer, mime, 'ref', userId);
+          results.push({
+            id,
+            name,
+            src: uploaded.proxyUrl,
+            r2Key: uploaded.key,
+          });
+          continue;
+        } catch (err: unknown) {
+          console.error(
+            '[R2 Session Ref Upload Error]:',
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+      }
+
+      results.push({ id, name, src: rawSrc });
+      continue;
+    }
+
+    if (isSafeHttpUrl(rawSrc)) {
+      results.push({ id, name, src: rawSrc, r2Key: existingR2Key });
+    }
+  }
+
+  return results;
+}
+
+function sanitizeSessionOutputs(rawOutputs: unknown): SessionOutputRecord[] {
+  if (!Array.isArray(rawOutputs)) return [];
+  const results: SessionOutputRecord[] = [];
+
+  for (let idx = 0; idx < Math.min(rawOutputs.length, 8); idx += 1) {
+    const entry = rawOutputs[idx];
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as Record<string, unknown>;
+    const id = typeof obj.id === 'string' ? obj.id.trim().slice(0, 100) : '';
+    const src = typeof obj.src === 'string' ? obj.src.trim() : '';
+    if (!id || !isSafeStoredImageSrc(src)) continue;
+
+    const rawSize = typeof obj.size === 'string' ? obj.size.trim() : 'auto';
+    const rawQuality = typeof obj.quality === 'string' ? obj.quality.trim() : 'auto';
+    const rawModel = typeof obj.model === 'string' ? obj.model.trim() : '';
+
+    results.push({
+      id,
+      src,
+      prompt: typeof obj.prompt === 'string' ? obj.prompt.trim().slice(0, 4000) : '',
+      revisedPrompt:
+        typeof obj.revisedPrompt === 'string' && obj.revisedPrompt.trim()
+          ? obj.revisedPrompt.trim().slice(0, 4000)
+          : undefined,
+      characterId:
+        typeof obj.characterId === 'string' && obj.characterId.trim()
+          ? obj.characterId.trim().slice(0, 64)
+          : 'prompt-draw',
+      characterName:
+        typeof obj.characterName === 'string' ? obj.characterName.trim().slice(0, 120) : '',
+      model: MODEL_PATTERN.test(rawModel) ? rawModel : 'gpt-image-2.6',
+      size: ALLOWED_SIZES.has(rawSize) ? rawSize : 'auto',
+      quality: ALLOWED_QUALITIES.has(rawQuality) ? rawQuality : 'auto',
+      createdAt:
+        typeof obj.createdAt === 'number' && Number.isFinite(obj.createdAt)
+          ? Math.trunc(obj.createdAt)
+          : Date.now(),
+      r2Key:
+        typeof obj.r2Key === 'string' && obj.r2Key.trim()
+          ? obj.r2Key.trim().slice(0, 256)
+          : undefined,
+      r2DateGroup:
+        typeof obj.r2DateGroup === 'string' && obj.r2DateGroup.trim()
+          ? obj.r2DateGroup.trim().slice(0, 32)
+          : undefined,
+      r2PublicUrl:
+        typeof obj.r2PublicUrl === 'string' && isSafeHttpUrl(obj.r2PublicUrl.trim())
+          ? obj.r2PublicUrl.trim()
+          : undefined,
+    });
+  }
+
+  return results;
+}
+
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
@@ -558,6 +702,76 @@ async function startServer() {
         });
       }
     },
+  );
+
+  // Higher JSON body limit for saving drawing sessions that may contain newly uploaded reference images
+  const handleUpsertSession = async (req: AuthenticatedRequest, res: Response) => {
+    const body = req.body as Record<string, unknown> | null;
+    if (!body || typeof body !== 'object') {
+      res.status(400).json({ error: '请求体必须为 JSON 对象。' });
+      return;
+    }
+
+    const paramId = typeof req.params.sessionId === 'string' ? req.params.sessionId.trim() : '';
+    const bodyId = typeof body.id === 'string' ? body.id.trim() : '';
+    const sessionId = paramId || bodyId || undefined;
+
+    const prompt = typeof body.prompt === 'string' ? body.prompt.slice(0, 4000) : '';
+    const title = typeof body.title === 'string' ? body.title.trim().slice(0, 60) : undefined;
+    const rawStyleId = typeof body.styleId === 'string' ? body.styleId.trim() : 'none';
+    const styleId = SAFE_STYLE_ID_PATTERN.test(rawStyleId) ? rawStyleId : 'none';
+
+    const rawSize = typeof body.size === 'string' ? body.size.trim() : 'auto';
+    const size = ALLOWED_SIZES.has(rawSize) ? rawSize : 'auto';
+
+    const rawQuality = typeof body.quality === 'string' ? body.quality.trim() : 'auto';
+    const quality = ALLOWED_QUALITIES.has(rawQuality) ? rawQuality : 'auto';
+
+    const rawModel = typeof body.model === 'string' ? body.model.trim() : 'gpt-image-2.6';
+    const model = MODEL_PATTERN.test(rawModel) ? rawModel : 'gpt-image-2.6';
+
+    const rawGenCount =
+      typeof body.generateCount === 'number' && Number.isFinite(body.generateCount)
+        ? Math.trunc(body.generateCount)
+        : 1;
+    const generateCount = Math.min(Math.max(rawGenCount, 1), 4);
+
+    try {
+      const referenceImages = await sanitizeAndPersistSessionReferences(
+        body.referenceImages,
+        req.user!.id,
+      );
+      const newOutputs = sanitizeSessionOutputs(body.newOutputs);
+
+      const saved = await saveDrawingSession(req.user!.id, {
+        id: sessionId,
+        title,
+        prompt,
+        styleId,
+        size,
+        quality,
+        model,
+        generateCount,
+        referenceImages,
+        newOutputs,
+      });
+
+      res.json({ session: saved });
+    } catch (err: unknown) {
+      if (err instanceof SessionStorageError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      res.status(503).json({ error: '保存画图会话失败，请稍后重试。' });
+    }
+  };
+
+  app.post('/api/sessions', requireAuth, express.json({ limit: '48mb' }), handleUpsertSession);
+  app.put(
+    '/api/sessions/:sessionId',
+    requireAuth,
+    express.json({ limit: '48mb' }),
+    handleUpsertSession,
   );
 
   app.use(express.json({ limit: '1mb' }));
@@ -774,6 +988,114 @@ async function startServer() {
       res.status(502).json({ error: '提示词优化服务暂时不可用，请稍后重试。' });
     }
   });
+
+  // ============================================
+  // Drawing Session History Routes (PostgreSQL-backed, per-user isolated)
+  // ============================================
+  app.get('/api/sessions', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const sessions = await listDrawingSessions(req.user!.id, 80);
+      res.json({ sessions });
+    } catch (err: unknown) {
+      if (err instanceof SessionStorageError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      res.status(503).json({ error: '无法读取画图会话列表，请稍后重试。' });
+    }
+  });
+
+  app.get(
+    '/api/sessions/:sessionId',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const sessionId = String(req.params.sessionId || '').trim();
+      try {
+        const session = await getDrawingSessionDetail(req.user!.id, sessionId);
+        if (!session) {
+          res.status(404).json({ error: '未找到对应的画图会话。' });
+          return;
+        }
+        res.json({ session });
+      } catch (err: unknown) {
+        if (err instanceof SessionStorageError) {
+          res.status(err.status).json({ error: err.message });
+          return;
+        }
+        res.status(503).json({ error: '加载会话详情失败，请稍后重试。' });
+      }
+    },
+  );
+
+  app.patch(
+    '/api/sessions/:sessionId',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const sessionId = String(req.params.sessionId || '').trim();
+      const body = req.body as Record<string, unknown> | null;
+      const title = typeof body?.title === 'string' ? body.title.trim() : '';
+      if (!title) {
+        res.status(400).json({ error: '会话标题不能为空。' });
+        return;
+      }
+
+      try {
+        const updated = await renameDrawingSession(req.user!.id, sessionId, title);
+        if (!updated) {
+          res.status(404).json({ error: '未找到对应的画图会话。' });
+          return;
+        }
+        res.json({ session: updated });
+      } catch (err: unknown) {
+        if (err instanceof SessionStorageError) {
+          res.status(err.status).json({ error: err.message });
+          return;
+        }
+        res.status(503).json({ error: '重命名会话失败，请稍后重试。' });
+      }
+    },
+  );
+
+  app.delete(
+    '/api/sessions/:sessionId',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const sessionId = String(req.params.sessionId || '').trim();
+      try {
+        const deleted = await deleteDrawingSession(req.user!.id, sessionId);
+        if (!deleted) {
+          res.status(404).json({ error: '未找到对应的画图会话。' });
+          return;
+        }
+        res.json({ ok: true });
+      } catch (err: unknown) {
+        if (err instanceof SessionStorageError) {
+          res.status(err.status).json({ error: err.message });
+          return;
+        }
+        res.status(503).json({ error: '删除会话失败，请稍后重试。' });
+      }
+    },
+  );
+
+  app.delete(
+    '/api/sessions/:sessionId/outputs/:outputId',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const sessionId = String(req.params.sessionId || '').trim();
+      const outputId = String(req.params.outputId || '').trim();
+      try {
+        await deleteDrawingSessionOutput(req.user!.id, sessionId, outputId);
+        res.json({ ok: true });
+      } catch (err: unknown) {
+        if (err instanceof SessionStorageError) {
+          res.status(err.status).json({ error: err.message });
+          return;
+        }
+        res.status(503).json({ error: '移除会话作品失败，请稍后重试。' });
+      }
+    },
+  );
 
   app.get('/api/r2/image', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const key = typeof req.query.key === 'string' ? req.query.key.trim() : '';

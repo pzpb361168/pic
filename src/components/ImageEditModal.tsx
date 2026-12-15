@@ -1,10 +1,12 @@
 import {
   AlertCircle,
   ArrowRight,
+  ArrowUpLeft,
   Check,
   Copy,
   Download,
   Eraser,
+  GripVertical,
   ImagePlus,
   Loader2,
   RefreshCw,
@@ -65,6 +67,9 @@ const REFERENCE_EDIT_PRESETS = [
 const MAX_FILE_BYTES = 10 * 1024 * 1024;
 const MAX_REFERENCE_IMAGES = 4;
 const ALLOWED_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+const INTERNAL_EDIT_DRAG_MIME = 'application/x-inkframe-edit-drag';
+
+type EditDragSource = { kind: 'main' } | { kind: 'ref'; index: number };
 
 async function ensureDataUrl(src: string): Promise<string> {
   if (src.startsWith('data:image/')) return src;
@@ -122,6 +127,8 @@ export function ImageEditModal({
   const [replacedNotice, setReplacedNotice] = useState<boolean>(false);
   const [isDraggingMain, setIsDraggingMain] = useState<boolean>(false);
   const [isDraggingRef, setIsDraggingRef] = useState<boolean>(false);
+  const [dragSource, setDragSource] = useState<EditDragSource | null>(null);
+  const [dragTarget, setDragTarget] = useState<'main' | number | null>(null);
   const [isOptimizing, setIsOptimizing] = useState<boolean>(false);
   const [optimizeError, setOptimizeError] = useState<string | null>(null);
   const [optimizeDraft, setOptimizeDraft] = useState<EditOptimizeDraft | null>(null);
@@ -152,6 +159,8 @@ export function ImageEditModal({
     setSelectedResultIdx(0);
     setError(null);
     setReplacedNotice(false);
+    setDragSource(null);
+    setDragTarget(null);
     setIsOptimizing(false);
     setOptimizeError(null);
     setOptimizeDraft(null);
@@ -295,9 +304,80 @@ export function ImageEditModal({
     e.target.value = '';
   };
 
+  const isInternalEditDrag = (e: DragEvent): boolean =>
+    dragSource !== null || e.dataTransfer.types.includes(INTERNAL_EDIT_DRAG_MIME);
+
+  const parseInternalDragSource = (e: DragEvent): EditDragSource | null => {
+    if (dragSource) return dragSource;
+    const raw = e.dataTransfer.getData(INTERNAL_EDIT_DRAG_MIME);
+    if (!raw) return null;
+    if (raw === 'main') return { kind: 'main' };
+    if (raw.startsWith('ref:')) {
+      const idx = Number.parseInt(raw.slice(4), 10);
+      if (!Number.isNaN(idx)) return { kind: 'ref', index: idx };
+    }
+    return null;
+  };
+
+  const reorderReferenceImages = (fromIdx: number, toIdx: number) => {
+    if (
+      fromIdx === toIdx ||
+      fromIdx < 0 ||
+      toIdx < 0 ||
+      fromIdx >= referenceImages.length ||
+      toIdx >= referenceImages.length
+    ) {
+      return;
+    }
+    setReferenceImages((prev) => {
+      const next = [...prev];
+      const [moved] = next.splice(fromIdx, 1);
+      next.splice(toIdx, 0, moved);
+      return next;
+    });
+  };
+
+  const swapRefWithMain = (refIdx: number) => {
+    const picked = referenceImages[refIdx];
+    if (!picked) return;
+    const oldMain = sourceSrc;
+    setSourceSrc(picked.src);
+    setReplacedNotice(false);
+    if (oldMain) {
+      setReferenceImages((prev) =>
+        prev.map((item, idx) =>
+          idx === refIdx
+            ? {
+                id: `main-swapped-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                src: oldMain,
+                name: '原主图',
+              }
+            : item,
+        ),
+      );
+    } else {
+      setReferenceImages((prev) => prev.filter((_, idx) => idx !== refIdx));
+    }
+  };
+
+  const clearDragIndicators = () => {
+    setDragSource(null);
+    setDragTarget(null);
+    setIsDraggingMain(false);
+    setIsDraggingRef(false);
+  };
+
   const handleMainDrop = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setIsDraggingMain(false);
+    if (isInternalEditDrag(e)) {
+      const src = parseInternalDragSource(e);
+      if (src?.kind === 'ref') {
+        swapRefWithMain(src.index);
+      }
+      clearDragIndicators();
+      return;
+    }
     const file = e.dataTransfer.files?.[0];
     if (file) void handleLoadMainFile(file);
   };
@@ -305,6 +385,10 @@ export function ImageEditModal({
   const handleRefDrop = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setIsDraggingRef(false);
+    if (isInternalEditDrag(e)) {
+      clearDragIndicators();
+      return;
+    }
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
       void handleLoadReferenceFiles(e.dataTransfer.files);
     }
@@ -549,9 +633,14 @@ export function ImageEditModal({
             {/* Main Image (图1) */}
             <div className="space-y-2">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-[#141416]">
-                  图 1 · 待修改主图
-                </span>
+                <div className="flex items-baseline gap-2">
+                  <span className="text-xs font-semibold text-[#141416]">
+                    图 1 · 待修改主图
+                  </span>
+                  {referenceImages.length > 0 && (
+                    <span className="text-[11px] text-[#82828A]">· 可拖入下方参考图互换为主图</span>
+                  )}
+                </div>
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
@@ -586,21 +675,43 @@ export function ImageEditModal({
               </div>
 
               <div
+                draggable={Boolean(sourceSrc)}
+                onDragStart={(e) => {
+                  if (!sourceSrc) return;
+                  setDragSource({ kind: 'main' });
+                  e.dataTransfer.effectAllowed = 'move';
+                  e.dataTransfer.setData(INTERNAL_EDIT_DRAG_MIME, 'main');
+                }}
                 onDragOver={(e) => {
                   e.preventDefault();
+                  if (isInternalEditDrag(e)) {
+                    if (dragSource?.kind === 'ref') {
+                      e.dataTransfer.dropEffect = 'move';
+                      setDragTarget('main');
+                    }
+                    return;
+                  }
                   setIsDraggingMain(true);
                 }}
-                onDragLeave={() => setIsDraggingMain(false)}
+                onDragLeave={() => {
+                  setIsDraggingMain(false);
+                  if (dragTarget === 'main') setDragTarget(null);
+                }}
                 onDrop={handleMainDrop}
+                onDragEnd={clearDragIndicators}
                 onClick={() => {
                   if (!sourceSrc) mainFileInputRef.current?.click();
                 }}
-                className={`relative flex min-h-[200px] items-center justify-center overflow-hidden rounded-xl border transition-colors ${
-                  isDraggingMain
-                    ? 'border-[#C83E2B] bg-[#C83E2B]/5'
-                    : sourceSrc
-                      ? 'border-[#E5E5E1] bg-[#141416]'
-                      : 'cursor-pointer border-dashed border-[#C8C8C2] bg-[#FAFAF8] hover:border-[#141416]'
+                className={`relative flex min-h-[200px] items-center justify-center overflow-hidden rounded-xl border transition-all ${
+                  dragTarget === 'main'
+                    ? 'border-[#C83E2B] bg-[#C83E2B]/10 ring-2 ring-[#C83E2B]/40'
+                    : isDraggingMain
+                      ? 'border-[#C83E2B] bg-[#C83E2B]/5'
+                      : sourceSrc
+                        ? `cursor-grab border-[#E5E5E1] bg-[#141416] active:cursor-grabbing ${
+                            dragSource?.kind === 'main' ? 'opacity-55' : ''
+                          }`
+                        : 'cursor-pointer border-dashed border-[#C8C8C2] bg-[#FAFAF8] hover:border-[#141416]'
                 }`}
               >
                 {sourceSrc ? (
@@ -608,18 +719,28 @@ export function ImageEditModal({
                     <img
                       src={sourceSrc}
                       alt="待修改主图"
+                      draggable={false}
                       referrerPolicy="no-referrer"
-                      className="max-h-[240px] max-w-full object-contain"
+                      className="max-h-[240px] max-w-full select-none object-contain"
                     />
-                    <span className="absolute top-2.5 left-2.5 rounded bg-black/75 px-2 py-0.5 font-mono text-[11px] font-medium text-white">
+                    <span className="pointer-events-none absolute top-2.5 left-2.5 rounded bg-black/75 px-2 py-0.5 font-mono text-[11px] font-medium tabular-nums text-white">
                       图 1
                     </span>
+                    {dragTarget === 'main' && (
+                      <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/55">
+                        <span className="rounded-lg bg-[#C83E2B] px-3 py-1.5 text-xs font-semibold text-white">
+                          松开即可设为图 1 主图
+                        </span>
+                      </div>
+                    )}
                   </>
                 ) : (
                   <div className="px-6 py-8 text-center">
                     <Upload className="mx-auto h-6 w-6 text-[#82828A]" />
                     <p className="mt-2.5 text-sm font-medium text-[#141416]">
-                      点击上传、拖拽或粘贴（Ctrl+V）待修改图片
+                      {dragTarget === 'main'
+                        ? '松开即可将此参考图设为图 1 主图'
+                        : '点击上传、拖拽或粘贴（Ctrl+V）待修改图片'}
                     </p>
                     <p className="mt-1 text-xs text-[#77777F]">支持 PNG / JPG / WebP，最大 10 MB</p>
                   </div>
@@ -627,7 +748,7 @@ export function ImageEditModal({
               </div>
             </div>
 
-            {/* Additional Reference Images Upload (图2 ~ 图5) */}
+            {/* Additional Reference Images Upload (图2 ~ 图5, drag-and-drop reorderable & swappable with 图1) */}
             <div className="space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-baseline gap-2">
@@ -637,6 +758,9 @@ export function ImageEditModal({
                   <span className="font-mono text-[11px] tabular-nums text-[#77777F]">
                     {referenceImages.length}/{MAX_REFERENCE_IMAGES}
                   </span>
+                  {referenceImages.length > 0 && (
+                    <span className="text-[11px] text-[#82828A]">· 拖拽调序或拖至图1互换</span>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-2">
@@ -671,6 +795,7 @@ export function ImageEditModal({
 
               <div
                 onDragOver={(e) => {
+                  if (isInternalEditDrag(e)) return;
                   e.preventDefault();
                   setIsDraggingRef(true);
                 }}
@@ -695,29 +820,86 @@ export function ImageEditModal({
                   </button>
                 ) : (
                   <div className="grid grid-cols-4 gap-2.5">
-                    {referenceImages.map((item, idx) => (
-                      <div
-                        key={item.id}
-                        className="group relative aspect-square overflow-hidden rounded-lg border border-[#DCDCD8] bg-[#141416]"
-                      >
-                        <img
-                          src={item.src}
-                          alt={item.name}
-                          className="h-full w-full object-cover"
-                        />
-                        <span className="absolute bottom-1 left-1 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[10px] font-medium text-white">
-                          图 {idx + 2}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveReference(item.id)}
-                          aria-label={`移除图 ${idx + 2}`}
-                          className="absolute top-1 right-1 flex h-5 w-5 items-center justify-center rounded-full bg-black/75 text-white transition-colors hover:bg-[#C83E2B]"
+                    {referenceImages.map((item, idx) => {
+                      const isBeingDragged =
+                        dragSource?.kind === 'ref' && dragSource.index === idx;
+                      const isDropTarget =
+                        dragTarget === idx &&
+                        dragSource !== null &&
+                        !(dragSource.kind === 'ref' && dragSource.index === idx);
+
+                      return (
+                        <div
+                          key={item.id}
+                          draggable
+                          onDragStart={(e) => {
+                            setDragSource({ kind: 'ref', index: idx });
+                            setDragTarget(idx);
+                            e.dataTransfer.effectAllowed = 'move';
+                            e.dataTransfer.setData(INTERNAL_EDIT_DRAG_MIME, `ref:${idx}`);
+                          }}
+                          onDragOver={(e) => {
+                            if (!isInternalEditDrag(e)) return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            e.dataTransfer.dropEffect = 'move';
+                            if (dragTarget !== idx) setDragTarget(idx);
+                          }}
+                          onDrop={(e) => {
+                            if (!isInternalEditDrag(e)) return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            const src = parseInternalDragSource(e);
+                            if (src?.kind === 'ref') {
+                              reorderReferenceImages(src.index, idx);
+                            } else if (src?.kind === 'main') {
+                              swapRefWithMain(idx);
+                            }
+                            clearDragIndicators();
+                          }}
+                          onDragEnd={clearDragIndicators}
+                          title={`拖动可调整图 ${idx + 2} 顺序，或拖至上方图 1 框内设为主图`}
+                          className={`group relative aspect-square cursor-grab overflow-hidden rounded-lg border bg-[#141416] transition-all active:cursor-grabbing ${
+                            isBeingDragged
+                              ? 'scale-[0.96] border-[#141416] opacity-45'
+                              : isDropTarget
+                                ? 'border-[#C83E2B] ring-2 ring-[#C83E2B]/40'
+                                : 'border-[#DCDCD8] hover:border-[#82828A]'
+                          }`}
                         >
-                          <X className="h-3 w-3" />
-                        </button>
-                      </div>
-                    ))}
+                          <img
+                            src={item.src}
+                            alt={item.name}
+                            draggable={false}
+                            referrerPolicy="no-referrer"
+                            className="h-full w-full select-none object-cover"
+                          />
+                          <span className="pointer-events-none absolute top-1 left-1 flex h-5 w-5 items-center justify-center rounded bg-black/60 text-white/90 opacity-0 transition-opacity group-hover:opacity-100">
+                            <GripVertical className="h-3 w-3" />
+                          </span>
+                          <span className="pointer-events-none absolute bottom-1 left-1 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums text-white">
+                            图 {idx + 2}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => swapRefWithMain(idx)}
+                            title="设为图 1 主图"
+                            aria-label={`将图 ${idx + 2} 设为图 1 主图`}
+                            className="absolute right-1 bottom-1 flex h-5 w-5 items-center justify-center rounded bg-black/75 text-white opacity-0 transition-all hover:bg-[#141416] group-hover:opacity-100 focus-visible:opacity-100"
+                          >
+                            <ArrowUpLeft className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveReference(item.id)}
+                            aria-label={`移除图 ${idx + 2}`}
+                            className="absolute top-1 right-1 flex h-5 w-5 items-center justify-center rounded-full bg-black/75 text-white transition-colors hover:bg-[#C83E2B]"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </div>
+                      );
+                    })}
 
                     {referenceImages.length < MAX_REFERENCE_IMAGES && (
                       <button
