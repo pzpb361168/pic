@@ -1,8 +1,11 @@
 import { GoogleGenAI, Type } from '@google/genai';
 import net from 'node:net';
 
+export type PromptOptimizeMode = 'generate' | 'edit';
+
 export interface PromptOptimizeInput {
   prompt: string;
+  mode?: PromptOptimizeMode;
   styleLabel?: string;
   styleSuffix?: string;
   aspectRatio?: string;
@@ -205,7 +208,7 @@ export function getPromptOptimizerStatus(): PromptOptimizerStatus {
   };
 }
 
-const SYSTEM_INSTRUCTION = `你是一名资深视觉艺术总监与 AI 生图提示词专家，擅长把用户的简短灵感扩写为结构清晰、画面感极强、可直接用于高质量图像生成模型的专业提示词。
+const GENERATE_SYSTEM_INSTRUCTION = `你是一名资深视觉艺术总监与 AI 生图提示词专家，擅长把用户的简短灵感扩写为结构清晰、画面感极强、可直接用于高质量图像生成模型的专业提示词。
 
 优化准则：
 1. 严格保留用户的核心主体、动作意图与原始语言（用户用中文就输出精炼高水准中文；用户用英文就输出专业英文）。
@@ -219,7 +222,44 @@ const SYSTEM_INSTRUCTION = `你是一名资深视觉艺术总监与 AI 生图提
   "highlights": ["简短概括补全了哪些构图/光影/材质提升点（2到3条，每条不超过24字）"]
 }`;
 
+const EDIT_SYSTEM_INSTRUCTION = `你是一名资深商业修图师与 AI 图像编辑（图生图 / 局部重绘）提示词专家，擅长将用户简短的改图需求改写为指令精准、融合自然、不破坏原图结构的高质量改图提示词。
+
+优化准则：
+1. 严格保留用户的核心修改意图与原始语言（用户用中文就输出精准自然的中文指令；用户用英文就输出专业英文指令）。
+2. 明确“改动范围”与“保持不变范围”：清晰指出图1中需要修改的目标区域或元素，并显式强调未提及的人物外貌、构图机位、姿态比例、背景结构与整体画风保持与图1一致，切勿把改图指令扩写成脱离原图的新场景。
+3. 强化融合真实感：针对修改部分补全材质纹理、颜色层次、边缘过渡、环境光反射、投影方向与景深匹配，确保改动自然贴合图1原本的光影条件。
+4. 尊重多图编号：图1始终是待修改主图；如果用户附加了参考图（编号依次为图2、图3等），请准确沿用或澄清图片编号对应关系，强调融合时的透视贴合、光影统一与细节一致，不要凭空捏造与参考图冲突的外观。
+5. 改图指令必须直接可用、紧凑精准（中文约 60～180 字，英文约 40～110 词），不要包含“好的”“修改如下”等对话废话，不要堆砌无意义标签，也不要在画面中凭空加入文字水印。
+6. 严格返回 JSON 对象，格式为：
+{
+  "optimizedPrompt": "可直接用于 AI 改图的完整优化指令",
+  "highlights": ["简短概括优化了哪些局部指令/原图保持/光影融合要点（2到3条，每条不超过24字）"]
+}`;
+
+function getSystemInstruction(mode: PromptOptimizeMode): string {
+  return mode === 'edit' ? EDIT_SYSTEM_INSTRUCTION : GENERATE_SYSTEM_INSTRUCTION;
+}
+
 function buildUserMessage(input: PromptOptimizeInput): string {
+  if (input.mode === 'edit') {
+    const lines: string[] = [`原始修改指令：${input.prompt}`];
+    const refCount = input.referenceCount && input.referenceCount > 0 ? input.referenceCount : 0;
+
+    if (refCount > 0) {
+      const refLabels = Array.from({ length: refCount }, (_, idx) => `图${idx + 2}`).join('、');
+      lines.push(
+        `图片输入情况：共 ${refCount + 1} 张图。其中「图1」为待修改主图，另外附带 ${refCount} 张参考图（${refLabels}）。请准确维护编号语义，明确局部替换或风格参考的融合细节。`,
+      );
+    } else {
+      lines.push(
+        '图片输入情况：仅 1 张待修改主图（图1）。请在保持原图未改动区域高度一致的前提下，精准强化局部修改描述与光影融合细节。',
+      );
+    }
+
+    lines.push('请输出严格符合要求的 JSON 对象。');
+    return lines.join('\n');
+  }
+
   const lines: string[] = [`原始提示词：${input.prompt}`];
 
   if (input.styleLabel && input.styleLabel !== '原样绘制') {
@@ -306,13 +346,14 @@ function parseOptimizerResponse(rawText: string): { optimizedPrompt: string; hig
 
 async function callOpenAiCompatibleOptimizer(
   config: ResolvedOpenAiConfig,
+  systemInstruction: string,
   userMessage: string,
 ): Promise<PromptOptimizeResult> {
   const makeRequest = async (useJsonMode: boolean) => {
     const payload: Record<string, unknown> = {
       model: config.model,
       messages: [
-        { role: 'system', content: SYSTEM_INSTRUCTION },
+        { role: 'system', content: systemInstruction },
         { role: 'user', content: userMessage },
       ],
       temperature: 0.7,
@@ -408,6 +449,7 @@ async function callOpenAiCompatibleOptimizer(
 
 async function callGeminiFallbackOptimizer(
   apiKey: string,
+  systemInstruction: string,
   userMessage: string,
 ): Promise<PromptOptimizeResult> {
   try {
@@ -424,19 +466,19 @@ async function callGeminiFallbackOptimizer(
       model: DEFAULT_GEMINI_MODEL,
       contents: userMessage,
       config: {
-        systemInstruction: SYSTEM_INSTRUCTION,
+        systemInstruction,
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,
           properties: {
             optimizedPrompt: {
               type: Type.STRING,
-              description: '可直接用于高质量 AI 图像生成的完整优化提示词',
+              description: '可直接用于高质量 AI 图像生成或局部改图的完整优化提示词',
             },
             highlights: {
               type: Type.ARRAY,
               items: { type: Type.STRING },
-              description: '2 到 3 条简短优化亮点摘要，概括补全的构图、光影与材质细节',
+              description: '2 到 3 条简短优化亮点摘要',
             },
           },
           required: ['optimizedPrompt', 'highlights'],
@@ -476,16 +518,18 @@ async function callGeminiFallbackOptimizer(
 export async function optimizeImagePrompt(
   input: PromptOptimizeInput,
 ): Promise<PromptOptimizeResult> {
-  const userMessage = buildUserMessage(input);
+  const mode: PromptOptimizeMode = input.mode === 'edit' ? 'edit' : 'generate';
+  const systemInstruction = getSystemInstruction(mode);
+  const userMessage = buildUserMessage({ ...input, mode });
   const openAi = getOpenAiOptimizerConfig();
 
   if (openAi.configured) {
-    return callOpenAiCompatibleOptimizer(openAi, userMessage);
+    return callOpenAiCompatibleOptimizer(openAi, systemInstruction, userMessage);
   }
 
   const geminiKey = getGeminiApiKey();
   if (geminiKey) {
-    return callGeminiFallbackOptimizer(geminiKey, userMessage);
+    return callGeminiFallbackOptimizer(geminiKey, systemInstruction, userMessage);
   }
 
   throw new PromptOptimizerError(
