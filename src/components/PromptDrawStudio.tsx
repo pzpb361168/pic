@@ -8,6 +8,7 @@ import {
   ImagePlus,
   Loader2,
   RefreshCw,
+  RotateCcw,
   Upload,
   Wand2,
   X,
@@ -26,8 +27,19 @@ import type {
   GeneratedArtwork,
   QualityValue,
 } from '../types/studio';
+import { apiFetch } from '../utils/apiClient';
 
 export const PROMPT_DRAW_CATEGORY_ID = 'prompt-draw';
+
+interface OptimizeDraft {
+  originalPrompt: string;
+  optimizedPrompt: string;
+  highlights: string[];
+  providerLabel: string;
+  model: string;
+  styleId: string;
+  styleLabel: string;
+}
 
 interface StylePreset {
   id: string;
@@ -170,6 +182,12 @@ export function PromptDrawStudio({
   const [copiedPrompt, setCopiedPrompt] = useState<boolean>(false);
   const [refUploadError, setRefUploadError] = useState<string | null>(null);
   const [isDraggingRef, setIsDraggingRef] = useState<boolean>(false);
+  const [isOptimizing, setIsOptimizing] = useState<boolean>(false);
+  const [optimizeError, setOptimizeError] = useState<string | null>(null);
+  const [optimizeDraft, setOptimizeDraft] = useState<OptimizeDraft | null>(null);
+  const [copiedDraft, setCopiedDraft] = useState<boolean>(false);
+  const [lastOriginalPrompt, setLastOriginalPrompt] = useState<string | null>(null);
+  const [appliedOptimizedStyleId, setAppliedOptimizedStyleId] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const refFileInputRef = useRef<HTMLInputElement | null>(null);
   const referenceImagesRef = useRef<DrawReferenceImage[]>(referenceImages);
@@ -265,11 +283,110 @@ export function PromptDrawStudio({
 
   const handleSelectStyle = (style: StylePreset) => {
     setSelectedStyleId(style.id);
-    onStyleSuffixChange?.(style.suffix);
+    if (appliedOptimizedStyleId && appliedOptimizedStyleId !== style.id) {
+      setAppliedOptimizedStyleId(null);
+      onStyleSuffixChange?.(style.suffix);
+    } else if (appliedOptimizedStyleId === style.id) {
+      onStyleSuffixChange?.('');
+    } else {
+      onStyleSuffixChange?.(style.suffix);
+    }
   };
 
+  const handleOptimizePrompt = async (sourcePromptOverride?: string) => {
+    const baseText = (sourcePromptOverride ?? prompt).trim();
+    if (!baseText) {
+      setOptimizeError('请先输入一段画面描述，再点击优化提示词。');
+      textareaRef.current?.focus();
+      return;
+    }
+
+    setIsOptimizing(true);
+    setOptimizeError(null);
+    setCopiedDraft(false);
+
+    try {
+      const response = await apiFetch('/api/prompts/optimize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prompt: baseText,
+          styleLabel: selectedStyle.label,
+          styleSuffix: selectedStyle.suffix,
+          aspectRatio: `${activeSizeOption.label} (${activeSizeOption.ratioLabel})`,
+          referenceCount: referenceImages.length,
+        }),
+      });
+
+      const data = (await response.json()) as {
+        optimizedPrompt?: string;
+        highlights?: string[];
+        providerLabel?: string;
+        model?: string;
+        error?: string;
+      };
+
+      if (!response.ok || !data.optimizedPrompt) {
+        setOptimizeError(data.error || '提示词优化失败，请稍后重试。');
+        return;
+      }
+
+      setOptimizeDraft({
+        originalPrompt: baseText,
+        optimizedPrompt: data.optimizedPrompt,
+        highlights: Array.isArray(data.highlights) ? data.highlights : [],
+        providerLabel: data.providerLabel || '语言模型',
+        model: data.model || '',
+        styleId: selectedStyle.id,
+        styleLabel: selectedStyle.label,
+      });
+    } catch {
+      setOptimizeError('网络异常，无法连接提示词优化服务，请稍后重试。');
+    } finally {
+      setIsOptimizing(false);
+    }
+  };
+
+  const handleApplyOptimizeDraft = () => {
+    if (!optimizeDraft) return;
+    const cleaned = optimizeDraft.optimizedPrompt.trim();
+    if (!cleaned) return;
+    setLastOriginalPrompt(prompt);
+    onPromptChange(cleaned);
+    if (optimizeDraft.styleId !== 'none' && optimizeDraft.styleId === selectedStyleId) {
+      setAppliedOptimizedStyleId(optimizeDraft.styleId);
+      onStyleSuffixChange?.('');
+    } else {
+      setAppliedOptimizedStyleId(null);
+    }
+    setOptimizeDraft(null);
+    setOptimizeError(null);
+  };
+
+  const handleUndoOptimizedPrompt = () => {
+    if (lastOriginalPrompt === null) return;
+    onPromptChange(lastOriginalPrompt);
+    setLastOriginalPrompt(null);
+    setAppliedOptimizedStyleId(null);
+    onStyleSuffixChange?.(selectedStyle.suffix);
+  };
+
+  const handleCopyDraft = async () => {
+    if (!optimizeDraft?.optimizedPrompt.trim()) return;
+    try {
+      await navigator.clipboard.writeText(optimizeDraft.optimizedPrompt.trim());
+      setCopiedDraft(true);
+      window.setTimeout(() => setCopiedDraft(false), 1800);
+    } catch {
+      setCopiedDraft(false);
+    }
+  };
+
+  const effectiveStyleSuffix =
+    appliedOptimizedStyleId === selectedStyleId ? '' : selectedStyle.suffix;
+
   const handleSubmit = () => {
-    void onGenerate(selectedStyle.suffix);
+    void onGenerate(effectiveStyleSuffix);
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -328,27 +445,56 @@ export function PromptDrawStudio({
 
         {/* Prompt Input */}
         <div className="space-y-2.5">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <label htmlFor="draw-prompt-input" className="text-sm font-semibold text-[#141416]">
               画面提示词
             </label>
-            <div className="flex items-center gap-3 text-xs text-[#66666D]">
+            <div className="flex items-center gap-2.5 text-xs text-[#66666D]">
               <span className="font-mono tabular-nums text-[#82828A]">
                 {prompt.trim().length} 字
               </span>
+              {lastOriginalPrompt !== null && (
+                <button
+                  type="button"
+                  onClick={handleUndoOptimizedPrompt}
+                  className="inline-flex items-center gap-1 text-[#52525B] transition-colors hover:text-[#141416] whitespace-nowrap"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  撤销优化
+                </button>
+              )}
               {prompt.length > 0 && (
                 <button
                   type="button"
                   onClick={() => {
                     onPromptChange('');
+                    setLastOriginalPrompt(null);
+                    setAppliedOptimizedStyleId(null);
+                    setOptimizeDraft(null);
+                    setOptimizeError(null);
+                    onStyleSuffixChange?.(selectedStyle.suffix);
                     textareaRef.current?.focus();
                   }}
-                  className="inline-flex items-center gap-1 text-[#52525B] transition-colors hover:text-[#141416]"
+                  className="inline-flex items-center gap-1 text-[#52525B] transition-colors hover:text-[#141416] whitespace-nowrap"
                 >
                   <Eraser className="h-3.5 w-3.5" />
                   清空
                 </button>
               )}
+              <button
+                type="button"
+                onClick={() => void handleOptimizePrompt()}
+                disabled={isOptimizing || isGenerating || !prompt.trim()}
+                title="结合当前画风与比例，调用语言大模型扩写构图、光影与材质细节"
+                className="inline-flex items-center gap-1.5 rounded-md border border-[#C83E2B]/35 bg-[#C83E2B]/5 px-2.5 py-1 text-xs font-medium text-[#B23524] transition-colors hover:border-[#C83E2B] hover:bg-[#C83E2B]/10 disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap"
+              >
+                {isOptimizing ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Wand2 className="h-3.5 w-3.5" />
+                )}
+                {isOptimizing ? '正在优化…' : '优化提示词'}
+              </button>
             </div>
           </div>
 
@@ -357,7 +503,10 @@ export function PromptDrawStudio({
             ref={textareaRef}
             rows={5}
             value={prompt}
-            onChange={(e) => onPromptChange(e.target.value)}
+            onChange={(e) => {
+              onPromptChange(e.target.value);
+              if (optimizeError) setOptimizeError(null);
+            }}
             onKeyDown={handleKeyDown}
             placeholder={
               referenceImages.length > 0
@@ -367,6 +516,123 @@ export function PromptDrawStudio({
             className="w-full resize-y rounded-xl border border-[#DCDCD8] bg-[#FAFAF8] px-3.5 py-3 text-sm leading-relaxed text-[#141416] outline-none transition-colors focus:border-[#141416] focus:bg-white"
           />
 
+          {optimizeError && (
+            <div
+              role="alert"
+              className="flex items-start justify-between gap-2 rounded-lg border border-[#C83E2B]/30 bg-[#C83E2B]/5 px-3 py-2 text-xs leading-relaxed text-[#A32E1E]"
+            >
+              <div className="flex items-start gap-2">
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <span>{optimizeError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setOptimizeError(null)}
+                aria-label="关闭提示"
+                className="shrink-0 text-[#A32E1E]/75 hover:text-[#A32E1E]"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
+          {/* Inline AI Prompt Optimization Preview & Compare Panel */}
+          {optimizeDraft && (
+            <div className="space-y-3 rounded-xl border border-[#DCDCD8] bg-[#FAFAF8] p-4">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-[#141416]">提示词优化预览</div>
+                  <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[11px] tabular-nums text-[#77777F]">
+                    <span>{optimizeDraft.providerLabel}</span>
+                    {optimizeDraft.model && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>{optimizeDraft.model}</span>
+                      </>
+                    )}
+                    <span aria-hidden="true">·</span>
+                    <span className="font-sans">{optimizeDraft.styleLabel}</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{optimizeDraft.optimizedPrompt.trim().length} 字</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setOptimizeDraft(null)}
+                  aria-label="关闭优化预览"
+                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[#77777F] transition-colors hover:bg-[#EEEEEA] hover:text-[#141416]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+
+              <textarea
+                rows={4}
+                aria-label="优化后的提示词预览"
+                value={optimizeDraft.optimizedPrompt}
+                onChange={(e) =>
+                  setOptimizeDraft((prev) =>
+                    prev ? { ...prev, optimizedPrompt: e.target.value } : null,
+                  )
+                }
+                className="w-full resize-y rounded-lg border border-[#E5E5E1] bg-white px-3 py-2.5 text-xs leading-relaxed text-[#141416] outline-none transition-colors focus:border-[#141416]"
+              />
+
+              {optimizeDraft.highlights.length > 0 && (
+                <div className="space-y-1 text-xs leading-relaxed text-[#52525B]">
+                  {optimizeDraft.highlights.map((item, idx) => (
+                    <p key={`opt-hl-${idx}`} className="flex items-start gap-1.5">
+                      <span className="font-mono text-[#82828A]" aria-hidden="true">
+                        ·
+                      </span>
+                      <span>{item}</span>
+                    </p>
+                  ))}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#EAEAE6] pt-3">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleOptimizePrompt(optimizeDraft.originalPrompt)}
+                    disabled={isOptimizing}
+                    className="inline-flex items-center gap-1 rounded-md border border-[#DCDCD8] bg-white px-2.5 py-1.5 text-xs font-medium text-[#141416] transition-colors hover:bg-[#F3F3F0] disabled:opacity-50 whitespace-nowrap"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${isOptimizing ? 'animate-spin' : ''}`} />
+                    重新优化
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyDraft()}
+                    className="inline-flex items-center gap-1 rounded-md border border-[#DCDCD8] bg-white px-2.5 py-1.5 text-xs font-medium text-[#141416] transition-colors hover:bg-[#F3F3F0] whitespace-nowrap"
+                  >
+                    {copiedDraft ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                    {copiedDraft ? '已复制' : '复制'}
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setOptimizeDraft(null)}
+                    className="rounded-md px-2.5 py-1.5 text-xs font-medium text-[#66666D] transition-colors hover:text-[#141416] whitespace-nowrap"
+                  >
+                    放弃
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleApplyOptimizeDraft}
+                    className="inline-flex items-center gap-1 rounded-md bg-[#141416] px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-[#27272A] whitespace-nowrap"
+                  >
+                    <Check className="h-3.5 w-3.5" />
+                    采用此提示词
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Quick Example Prompts */}
           <div className="space-y-1.5">
             <span className="block text-[11px] font-medium text-[#77777F]">试试示例提示词</span>
@@ -375,7 +641,14 @@ export function PromptDrawStudio({
                 <button
                   key={sample.label}
                   type="button"
-                  onClick={() => onPromptChange(sample.text)}
+                  onClick={() => {
+                    onPromptChange(sample.text);
+                    setLastOriginalPrompt(null);
+                    setAppliedOptimizedStyleId(null);
+                    setOptimizeDraft(null);
+                    setOptimizeError(null);
+                    onStyleSuffixChange?.(selectedStyle.suffix);
+                  }}
                   className="rounded-md border border-[#E5E5E1] bg-[#FAFAF8] px-2.5 py-1 text-xs text-[#3F3F46] transition-colors hover:border-[#141416] hover:bg-white hover:text-[#141416]"
                 >
                   {sample.label}
@@ -504,10 +777,14 @@ export function PromptDrawStudio({
 
         {/* Optional Art Style Selector */}
         <div className="space-y-2">
-          <div className="flex items-baseline justify-between">
+          <div className="flex items-baseline justify-between gap-2">
             <span className="text-sm font-semibold text-[#141416]">画风倾向</span>
             <span className="text-xs text-[#77777F]">
-              {selectedStyle.id === 'none' ? '完全按你的提示词绘制' : `附加「${selectedStyle.label}」质感`}
+              {appliedOptimizedStyleId === selectedStyle.id && selectedStyle.id !== 'none'
+                ? `已融入「${selectedStyle.label}」优化文案`
+                : selectedStyle.id === 'none'
+                  ? '完全按你的提示词绘制'
+                  : `附加「${selectedStyle.label}」质感`}
             </span>
           </div>
           <div className="grid grid-cols-3 gap-2">
@@ -775,7 +1052,13 @@ export function PromptDrawStudio({
               <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
-                  onClick={() => onPromptChange(activeArtwork.prompt)}
+                  onClick={() => {
+                    onPromptChange(activeArtwork.prompt);
+                    setLastOriginalPrompt(null);
+                    setAppliedOptimizedStyleId(null);
+                    setOptimizeDraft(null);
+                    onStyleSuffixChange?.(selectedStyle.suffix);
+                  }}
                   className="inline-flex items-center gap-1 rounded-md border border-[#DCDCD8] bg-white px-2.5 py-1.5 text-xs font-medium text-[#141416] transition-colors hover:bg-[#F3F3F0] whitespace-nowrap"
                 >
                   <RefreshCw className="h-3 w-3" />

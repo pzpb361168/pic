@@ -31,6 +31,11 @@ import {
   listR2ImagesForUser,
   uploadImageToR2ForUser,
 } from './server/r2Storage.ts';
+import {
+  getPromptOptimizerStatus,
+  optimizeImagePrompt,
+  PromptOptimizerError,
+} from './server/promptOptimizer.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -701,6 +706,7 @@ async function startServer() {
   app.get('/api/config', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     const config = getValidatedApiConfig();
     const r2 = getR2Config();
+    const optimizer = getPromptOptimizerStatus();
     const userR2Prefix = buildUserR2Prefix(r2.prefix, req.user!.id);
     res.json({
       configured: Boolean(config.url && config.key),
@@ -711,7 +717,60 @@ async function startServer() {
       r2Configured: r2.configured,
       r2Bucket: r2.bucket,
       r2Prefix: userR2Prefix,
+      optimizerConfigured: optimizer.configured,
+      optimizerProvider: optimizer.provider,
+      optimizerModel: optimizer.model,
     });
+  });
+
+  app.post('/api/prompts/optimize', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const body = req.body as Record<string, unknown> | null;
+    if (!body || typeof body !== 'object') {
+      res.status(400).json({ error: '请求体必须为 JSON 对象。' });
+      return;
+    }
+
+    const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+    if (!prompt) {
+      res.status(400).json({ error: '请先输入需要优化的画面提示词。' });
+      return;
+    }
+    if (prompt.length > 2000) {
+      res.status(400).json({ error: '待优化提示词长度不能超过 2000 个字符。' });
+      return;
+    }
+
+    const styleLabel =
+      typeof body.styleLabel === 'string' ? body.styleLabel.trim().slice(0, 40) : undefined;
+    const styleSuffix =
+      typeof body.styleSuffix === 'string' ? body.styleSuffix.trim().slice(0, 300) : undefined;
+    const aspectRatio =
+      typeof body.aspectRatio === 'string' ? body.aspectRatio.trim().slice(0, 32) : undefined;
+    const rawRefCount =
+      typeof body.referenceCount === 'number' && Number.isFinite(body.referenceCount)
+        ? Math.trunc(body.referenceCount)
+        : 0;
+    const referenceCount = Math.min(Math.max(rawRefCount, 0), 4);
+
+    try {
+      const result = await optimizeImagePrompt({
+        prompt,
+        styleLabel,
+        styleSuffix,
+        aspectRatio,
+        referenceCount,
+      });
+      res.json(result);
+    } catch (err: unknown) {
+      if (err instanceof PromptOptimizerError) {
+        res.status(err.status).json({
+          error: err.message,
+          ...(err.code ? { code: err.code } : {}),
+        });
+        return;
+      }
+      res.status(502).json({ error: '提示词优化服务暂时不可用，请稍后重试。' });
+    }
   });
 
   app.get('/api/r2/image', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
