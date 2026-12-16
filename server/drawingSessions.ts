@@ -101,69 +101,195 @@ export function deriveSessionTitle(explicitTitle: string | undefined, prompt: st
   return '未命名画图会话';
 }
 
-function getPgPoolConfig(): PoolConfig | null {
-  const rawUrl = (
-    process.env.DATABASE_URL ||
-    process.env.PG_CONNECTION_URL ||
-    process.env.POSTGRES_URL ||
-    ''
-  ).trim();
-  const rawHost = (process.env.PG_HOST || '').trim();
-  const rawUser = (process.env.PG_USER || '').trim();
-  const rawPassword = process.env.PG_PASSWORD ?? '';
-  const rawDatabase = (process.env.PG_DATABASE || '').trim();
-  const rawPort = (process.env.PG_PORT || '5432').trim();
-  const rawSsl = (process.env.PG_SSL || '').trim().toLowerCase();
-
-  let ssl: PoolConfig['ssl'] = undefined;
-  if (rawSsl === 'true' || rawSsl === '1' || rawSsl === 'require') {
-    ssl = { rejectUnauthorized: false };
-  } else if (rawSsl === 'verify-full') {
-    ssl = { rejectUnauthorized: true };
-  } else if (rawSsl === 'false' || rawSsl === '0' || rawSsl === 'disable') {
-    ssl = false;
+function stripWrappingQuotes(value: string): string {
+  const trimmed = value.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1).trim();
   }
+  return trimmed;
+}
+
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+interface ResolvedPgConfig {
+  poolConfig: PoolConfig;
+  sslExplicit: boolean;
+}
+
+function resolveSslOption(rawSsl: string): PoolConfig['ssl'] | undefined {
+  const normalized = rawSsl.trim().toLowerCase();
+  if (normalized === 'true' || normalized === '1' || normalized === 'require') {
+    return { rejectUnauthorized: false };
+  }
+  if (normalized === 'verify-full' || normalized === 'verify-ca') {
+    return { rejectUnauthorized: true };
+  }
+  if (normalized === 'false' || normalized === '0' || normalized === 'disable') {
+    return false;
+  }
+  return undefined;
+}
+
+function getResolvedPgConfig(): ResolvedPgConfig | null {
+  const rawUrl = stripWrappingQuotes(
+    process.env.DATABASE_URL ||
+      process.env.PG_CONNECTION_URL ||
+      process.env.POSTGRES_URL ||
+      process.env.POSTGRESQL_URL ||
+      '',
+  );
+  const rawHost = stripWrappingQuotes(process.env.PG_HOST || process.env.PGHOST || '');
+  const rawUser = stripWrappingQuotes(process.env.PG_USER || process.env.PGUSER || '');
+  const rawPassword = process.env.PG_PASSWORD ?? process.env.PGPASSWORD ?? '';
+  const rawDatabase = stripWrappingQuotes(
+    process.env.PG_DATABASE || process.env.PGDATABASE || '',
+  );
+  const rawPort = stripWrappingQuotes(process.env.PG_PORT || process.env.PGPORT || '');
+  const rawSsl = stripWrappingQuotes(process.env.PG_SSL || process.env.PGSSLMODE || '');
+
+  const explicitSsl = resolveSslOption(rawSsl);
+  const basePoolOptions = {
+    max: 10,
+    idleTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 8_000,
+    statement_timeout: 15_000,
+  };
+
+  let urlHost = '';
+  let urlPort = '';
+  let urlUser = '';
+  let urlPassword = '';
+  let urlDatabase = '';
+  let urlSslMode = '';
+  let urlParsed = false;
 
   if (rawUrl) {
-    const config: PoolConfig = {
-      connectionString: rawUrl,
-      max: 10,
-      idleTimeoutMillis: 30_000,
-      connectionTimeoutMillis: 8_000,
-      statement_timeout: 15_000,
-    };
-    if (ssl !== undefined) {
-      config.ssl = ssl;
-    } else if (/sslmode=(require|verify-ca|verify-full)/i.test(rawUrl)) {
-      config.ssl = { rejectUnauthorized: false };
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol === 'postgres:' || parsed.protocol === 'postgresql:') {
+        urlParsed = true;
+        urlHost = parsed.hostname;
+        urlPort = parsed.port;
+        urlUser = parsed.username ? safeDecodeURIComponent(parsed.username) : '';
+        urlPassword = parsed.password ? safeDecodeURIComponent(parsed.password) : '';
+        const cleanedPath = parsed.pathname.replace(/^\/+/, '');
+        urlDatabase = cleanedPath ? safeDecodeURIComponent(cleanedPath) : '';
+        urlSslMode = parsed.searchParams.get('sslmode') || '';
+      }
+    } catch {
+      urlParsed = false;
     }
-    return config;
   }
 
-  if (rawHost && rawUser && rawDatabase) {
-    const parsedPort = Number.parseInt(rawPort, 10);
-    const config: PoolConfig = {
-      host: rawHost,
-      port: Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 5432,
-      user: rawUser,
-      password: rawPassword,
-      database: rawDatabase,
-      max: 10,
-      idleTimeoutMillis: 30_000,
-      connectionTimeoutMillis: 8_000,
-      statement_timeout: 15_000,
+  // Merge URL components with discrete PG_* variables so a partial DATABASE_URL
+  // (e.g. missing password or database name) seamlessly picks up PG_PASSWORD / PG_DATABASE.
+  const host = urlHost || rawHost;
+  const user = urlUser || rawUser;
+  const password = urlPassword || rawPassword;
+  const database = urlDatabase || rawDatabase;
+  const portStr = urlPort || rawPort || '5432';
+  const parsedPort = Number.parseInt(portStr, 10);
+  const port = Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 5432;
+
+  const inferredUrlSsl = urlSslMode ? resolveSslOption(urlSslMode) : undefined;
+  const effectiveSsl = explicitSsl !== undefined ? explicitSsl : inferredUrlSsl;
+  const sslExplicit = explicitSsl !== undefined;
+
+  if (host && (user || database)) {
+    const poolConfig: PoolConfig = {
+      host,
+      port,
+      user: user || undefined,
+      password: password || undefined,
+      database: database || undefined,
+      ...basePoolOptions,
     };
-    if (ssl !== undefined) {
-      config.ssl = ssl;
+    if (effectiveSsl !== undefined) {
+      poolConfig.ssl = effectiveSsl;
     }
-    return config;
+    return { poolConfig, sslExplicit };
+  }
+
+  // Fallback when rawUrl exists with custom syntax that URL() couldn't parse
+  if (rawUrl && !urlParsed) {
+    const poolConfig: PoolConfig = {
+      connectionString: rawUrl,
+      ...(rawPassword ? { password: rawPassword } : {}),
+      ...(rawDatabase ? { database: rawDatabase } : {}),
+      ...(rawUser ? { user: rawUser } : {}),
+      ...basePoolOptions,
+    };
+    if (effectiveSsl !== undefined) {
+      poolConfig.ssl = effectiveSsl;
+    } else if (/sslmode=(require|verify-ca|verify-full)/i.test(rawUrl)) {
+      poolConfig.ssl = { rejectUnauthorized: false };
+    }
+    return { poolConfig, sslExplicit };
   }
 
   return null;
 }
 
 export function isPostgresConfigured(): boolean {
-  return getPgPoolConfig() !== null;
+  return getResolvedPgConfig() !== null;
+}
+
+function classifyPgError(err: unknown, fallbackMessage: string): SessionStorageError {
+  if (err instanceof SessionStorageError) return err;
+  const pgErr = err as { code?: string; message?: string } | null;
+  const code = typeof pgErr?.code === 'string' ? pgErr.code : '';
+  const msg = typeof pgErr?.message === 'string' ? pgErr.message : '';
+
+  if (code === '28P01' || code === '28000' || /password authentication failed/i.test(msg)) {
+    return new SessionStorageError('PostgreSQL 数据库账号或密码验证失败，请检查配置。', 503, {
+      cause: err,
+    });
+  }
+  if (/client password must be a string|SASL/i.test(msg)) {
+    return new SessionStorageError('PostgreSQL 缺少有效的数据库密码，请检查连接配置。', 503, {
+      cause: err,
+    });
+  }
+  if (code === '3D000' || /database .* does not exist/i.test(msg)) {
+    return new SessionStorageError('PostgreSQL 目标数据库不存在，请检查数据库名是否正确。', 503, {
+      cause: err,
+    });
+  }
+  if (code === '42501' || /permission denied/i.test(msg)) {
+    return new SessionStorageError('PostgreSQL 数据库账号缺少建表或写入权限，请检查权限设置。', 503, {
+      cause: err,
+    });
+  }
+  if (
+    code === 'ECONNREFUSED' ||
+    code === 'ETIMEDOUT' ||
+    code === 'ENOTFOUND' ||
+    code === 'EHOSTUNREACH' ||
+    /timeout|ECONNREFUSED|ENOTFOUND|ETIMEDOUT/i.test(msg)
+  ) {
+    return new SessionStorageError(
+      '无法连接到 PostgreSQL 服务器，请检查地址、端口及防火墙/白名单设置。',
+      503,
+      { cause: err },
+    );
+  }
+  if (/SSL|certificate|self-signed|pg_hba\.conf/i.test(msg)) {
+    return new SessionStorageError(
+      'PostgreSQL SSL 连接协商失败，请在环境变量中设置 PG_SSL=true 或 PG_SSL=false。',
+      503,
+      { cause: err },
+    );
+  }
+  return new SessionStorageError(fallbackMessage, 503, { cause: err });
 }
 
 let cachedPool: Pool | null = null;
@@ -175,84 +301,117 @@ function getPoolSignature(): string {
     process.env.DATABASE_URL || '',
     process.env.PG_CONNECTION_URL || '',
     process.env.POSTGRES_URL || '',
-    process.env.PG_HOST || '',
-    process.env.PG_PORT || '',
-    process.env.PG_USER || '',
-    process.env.PG_DATABASE || '',
-    process.env.PG_SSL || '',
+    process.env.POSTGRESQL_URL || '',
+    process.env.PG_HOST || process.env.PGHOST || '',
+    process.env.PG_PORT || process.env.PGPORT || '',
+    process.env.PG_USER || process.env.PGUSER || '',
+    process.env.PG_PASSWORD || process.env.PGPASSWORD ? '1' : '0',
+    process.env.PG_DATABASE || process.env.PGDATABASE || '',
+    process.env.PG_SSL || process.env.PGSSLMODE || '',
   ].join('|');
 }
 
+function createManagedPool(config: PoolConfig): Pool {
+  const pool = new Pool(config);
+  pool.on('error', (err) => {
+    console.error('[PostgreSQL Pool Error]:', err.message);
+  });
+  return pool;
+}
+
+async function ensureDrawingSessionSchema(targetPool: Pool): Promise<void> {
+  await targetPool.query(`
+    CREATE TABLE IF NOT EXISTS drawing_sessions (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      prompt TEXT NOT NULL DEFAULT '',
+      style_id TEXT NOT NULL DEFAULT 'none',
+      size TEXT NOT NULL DEFAULT 'auto',
+      quality TEXT NOT NULL DEFAULT 'auto',
+      model TEXT NOT NULL DEFAULT 'gpt-image-2.6',
+      generate_count INTEGER NOT NULL DEFAULT 1,
+      reference_images JSONB NOT NULL DEFAULT '[]'::jsonb,
+      cover_src TEXT,
+      output_count INTEGER NOT NULL DEFAULT 0,
+      created_at BIGINT NOT NULL,
+      updated_at BIGINT NOT NULL
+    );
+  `);
+  await targetPool.query(`
+    CREATE INDEX IF NOT EXISTS idx_drawing_sessions_user_updated
+      ON drawing_sessions (user_id, updated_at DESC);
+  `);
+  await targetPool.query(`
+    CREATE TABLE IF NOT EXISTS drawing_session_outputs (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL REFERENCES drawing_sessions(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL,
+      src TEXT NOT NULL,
+      prompt TEXT NOT NULL DEFAULT '',
+      revised_prompt TEXT,
+      character_id TEXT NOT NULL DEFAULT 'prompt-draw',
+      character_name TEXT NOT NULL DEFAULT '',
+      model TEXT NOT NULL DEFAULT '',
+      size TEXT NOT NULL DEFAULT 'auto',
+      quality TEXT NOT NULL DEFAULT 'auto',
+      r2_key TEXT,
+      r2_date_group TEXT,
+      r2_public_url TEXT,
+      created_at BIGINT NOT NULL
+    );
+  `);
+  await targetPool.query(`
+    CREATE INDEX IF NOT EXISTS idx_drawing_session_outputs_session_created
+      ON drawing_session_outputs (session_id, created_at DESC);
+  `);
+  await targetPool.query(`
+    CREATE INDEX IF NOT EXISTS idx_drawing_session_outputs_user_created
+      ON drawing_session_outputs (user_id, created_at DESC);
+  `);
+}
+
 async function getReadyPgPool(): Promise<Pool | null> {
-  const config = getPgPoolConfig();
-  if (!config) return null;
+  const resolved = getResolvedPgConfig();
+  if (!resolved) return null;
 
   const sig = getPoolSignature();
   if (!cachedPool || cachedPoolKey !== sig) {
     if (cachedPool) {
       void cachedPool.end().catch(() => {});
     }
-    const pool = new Pool(config);
-    pool.on('error', (err) => {
-      console.error('[PostgreSQL Pool Error]:', err.message);
-    });
-    cachedPool = pool;
+    cachedPool = createManagedPool(resolved.poolConfig);
     cachedPoolKey = sig;
     schemaReadyPromise = null;
   }
 
   if (!schemaReadyPromise) {
-    const targetPool = cachedPool;
     schemaReadyPromise = (async () => {
-      await targetPool.query(`
-        CREATE TABLE IF NOT EXISTS drawing_sessions (
-          id TEXT PRIMARY KEY,
-          user_id TEXT NOT NULL,
-          title TEXT NOT NULL,
-          prompt TEXT NOT NULL DEFAULT '',
-          style_id TEXT NOT NULL DEFAULT 'none',
-          size TEXT NOT NULL DEFAULT 'auto',
-          quality TEXT NOT NULL DEFAULT 'auto',
-          model TEXT NOT NULL DEFAULT 'gpt-image-2.6',
-          generate_count INTEGER NOT NULL DEFAULT 1,
-          reference_images JSONB NOT NULL DEFAULT '[]'::jsonb,
-          cover_src TEXT,
-          output_count INTEGER NOT NULL DEFAULT 0,
-          created_at BIGINT NOT NULL,
-          updated_at BIGINT NOT NULL
-        );
-      `);
-      await targetPool.query(`
-        CREATE INDEX IF NOT EXISTS idx_drawing_sessions_user_updated
-          ON drawing_sessions (user_id, updated_at DESC);
-      `);
-      await targetPool.query(`
-        CREATE TABLE IF NOT EXISTS drawing_session_outputs (
-          id TEXT PRIMARY KEY,
-          session_id TEXT NOT NULL REFERENCES drawing_sessions(id) ON DELETE CASCADE,
-          user_id TEXT NOT NULL,
-          src TEXT NOT NULL,
-          prompt TEXT NOT NULL DEFAULT '',
-          revised_prompt TEXT,
-          character_id TEXT NOT NULL DEFAULT 'prompt-draw',
-          character_name TEXT NOT NULL DEFAULT '',
-          model TEXT NOT NULL DEFAULT '',
-          size TEXT NOT NULL DEFAULT 'auto',
-          quality TEXT NOT NULL DEFAULT 'auto',
-          r2_key TEXT,
-          r2_date_group TEXT,
-          r2_public_url TEXT,
-          created_at BIGINT NOT NULL
-        );
-      `);
-      await targetPool.query(`
-        CREATE INDEX IF NOT EXISTS idx_drawing_session_outputs_session_created
-          ON drawing_session_outputs (session_id, created_at DESC);
-      `);
-      await targetPool.query(`
-        CREATE INDEX IF NOT EXISTS idx_drawing_session_outputs_user_created
-          ON drawing_session_outputs (user_id, created_at DESC);
-      `);
+      try {
+        await ensureDrawingSessionSchema(cachedPool!);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        // Auto-retry once with toggled SSL when PG_SSL was not explicitly forced
+        if (!resolved.sslExplicit) {
+          const needsSsl = /no pg_hba\.conf entry.*SSL off|SSL is required|requires SSL/i.test(msg);
+          const rejectsSsl = /server does not support SSL connections/i.test(msg);
+          if (needsSsl || rejectsSsl) {
+            const retryConfig: PoolConfig = {
+              ...resolved.poolConfig,
+              ssl: needsSsl ? { rejectUnauthorized: false } : false,
+            };
+            const oldPool = cachedPool;
+            const retryPool = createManagedPool(retryConfig);
+            cachedPool = retryPool;
+            if (oldPool) {
+              void oldPool.end().catch(() => {});
+            }
+            await ensureDrawingSessionSchema(retryPool);
+            return;
+          }
+        }
+        throw err;
+      }
     })().catch((err: unknown) => {
       schemaReadyPromise = null;
       throw err;
@@ -403,9 +562,7 @@ export async function listDrawingSessions(
       '[SessionStorage listDrawingSessions Error]:',
       err instanceof Error ? err.message : String(err),
     );
-    throw new SessionStorageError('无法读取画图会话列表，请检查数据库连接配置。', 503, {
-      cause: err,
-    });
+    throw classifyPgError(err, '无法读取画图会话列表，请检查数据库连接配置。');
   }
 }
 
@@ -495,7 +652,7 @@ export async function getDrawingSessionDetail(
       '[SessionStorage getDrawingSessionDetail Error]:',
       err instanceof Error ? err.message : String(err),
     );
-    throw new SessionStorageError('无法加载会话详情，请稍后重试。', 503, { cause: err });
+    throw classifyPgError(err, '无法加载会话详情，请稍后重试。');
   }
 }
 
@@ -736,7 +893,7 @@ export async function saveDrawingSession(
       '[SessionStorage saveDrawingSession Error]:',
       err instanceof Error ? err.message : String(err),
     );
-    throw new SessionStorageError('保存画图会话失败，请稍后重试。', 503, { cause: err });
+    throw classifyPgError(err, '保存画图会话失败，请稍后重试。');
   }
 }
 
@@ -804,7 +961,7 @@ export async function renameDrawingSession(
       '[SessionStorage renameDrawingSession Error]:',
       err instanceof Error ? err.message : String(err),
     );
-    throw new SessionStorageError('重命名会话失败，请稍后重试。', 503, { cause: err });
+    throw classifyPgError(err, '重命名会话失败，请稍后重试。');
   }
 }
 
@@ -837,7 +994,7 @@ export async function deleteDrawingSession(userId: string, sessionId: string): P
       '[SessionStorage deleteDrawingSession Error]:',
       err instanceof Error ? err.message : String(err),
     );
-    throw new SessionStorageError('删除会话失败，请稍后重试。', 503, { cause: err });
+    throw classifyPgError(err, '删除会话失败，请稍后重试。');
   }
 }
 
@@ -914,6 +1071,6 @@ export async function deleteDrawingSessionOutput(
       '[SessionStorage deleteDrawingSessionOutput Error]:',
       err instanceof Error ? err.message : String(err),
     );
-    throw new SessionStorageError('移除会话作品失败，请稍后重试。', 503, { cause: err });
+    throw classifyPgError(err, '移除会话作品失败，请稍后重试。');
   }
 }
